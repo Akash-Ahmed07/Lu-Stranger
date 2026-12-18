@@ -5,6 +5,7 @@ import {
   RefreshCw,
   Send,
   ShieldAlert,
+  SkipForward,
   X,
 } from 'lucide-react';
 import { LuLogo } from './LuLogo';
@@ -28,6 +29,7 @@ interface ChatWorkspaceProps {
   onSendMessage: (text: string) => boolean;
   onSendTyping: (isTyping: boolean) => void;
   onLeaveChat: () => void;
+  onSkipChat: () => void;
   onFindNew: () => void;
   onBackHome: () => void;
   onOpenReport: () => void;
@@ -56,6 +58,7 @@ export function ChatWorkspace({
   onSendMessage,
   onSendTyping,
   onLeaveChat,
+  onSkipChat,
   onFindNew,
   onBackHome,
   onOpenReport,
@@ -63,11 +66,13 @@ export function ChatWorkspace({
 }: ChatWorkspaceProps) {
   const [draft, setDraft] = useState('');
   const [confirmLeave, setConfirmLeave] = useState(false);
+  const [isSkipping, setIsSkipping] = useState(false);
   const [showBroadenHint, setShowBroadenHint] = useState(false);
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const typingTimerRef = useRef<number | null>(null);
+  const skipTimerRef = useRef<number | null>(null);
   const isTypingSentRef = useRef<boolean>(false);
 
   useEffect(() => {
@@ -84,8 +89,15 @@ export function ChatWorkspace({
   }, [chatPhase, selectedScope, selectedTopic]);
 
   useEffect(() => {
+    setIsSkipping(false);
+    if (skipTimerRef.current !== null) {
+      window.clearTimeout(skipTimerRef.current);
+      skipTimerRef.current = null;
+    }
+
     if (chatPhase === 'connected') {
       setConfirmLeave(false);
+      setDraft('');
       inputRef.current?.focus();
     } else {
       setConfirmLeave(false);
@@ -94,6 +106,17 @@ export function ChatWorkspace({
       }
     }
   }, [chatPhase]);
+
+  useEffect(() => {
+    return () => {
+      if (skipTimerRef.current !== null) {
+        window.clearTimeout(skipTimerRef.current);
+      }
+      if (typingTimerRef.current !== null) {
+        window.clearTimeout(typingTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!confirmLeave) return;
@@ -110,6 +133,19 @@ export function ChatWorkspace({
       isTypingSentRef.current = false;
       onSendTyping(false);
     }
+  };
+
+  const triggerSmoothTransition = (callback: () => void) => {
+    if (isSkipping) return;
+    setConfirmLeave(false);
+    stopTypingSignal();
+    setDraft('');
+    setIsSkipping(true);
+    skipTimerRef.current = window.setTimeout(() => {
+      skipTimerRef.current = null;
+      setIsSkipping(false);
+      callback();
+    }, 200);
   };
 
   const handleDraftChange = (value: string) => {
@@ -135,7 +171,7 @@ export function ChatWorkspace({
 
   const handleSend = () => {
     const trimmed = draft.trim();
-    if (!trimmed || chatPhase !== 'connected') return;
+    if (!trimmed || chatPhase !== 'connected' || isSkipping) return;
     const sent = onSendMessage(trimmed);
     if (sent) {
       setDraft('');
@@ -158,11 +194,19 @@ export function ChatWorkspace({
       <section
         aria-live="polite"
         aria-label="Finding a stranger"
-        className="w-full max-w-[440px] bg-white dark:bg-[#121918] border border-[#dce4e1] dark:border-[#222e2b] rounded-3xl p-8 shadow-[0_18px_50px_-12px_rgba(12,35,28,0.08)] flex flex-col items-center text-center"
+        className="animate-view-enter w-full max-w-[440px] bg-white dark:bg-[#121918] border border-[#dce4e1] dark:border-[#222e2b] rounded-3xl p-8 shadow-[0_18px_50px_-12px_rgba(12,35,28,0.08)] flex flex-col items-center text-center"
       >
         <div className="relative flex items-center justify-center w-32 h-32">
           <div
-            className="absolute inset-0 rounded-3xl bg-[#0b6e4f]/10 dark:bg-[#138a63]/20 animate-pulse"
+            className="absolute inset-0 rounded-3xl border-2 border-[#0b6e4f]/30 dark:border-[#138a63]/40 animate-radar-ring"
+            aria-hidden="true"
+          />
+          <div
+            className="absolute inset-0 rounded-3xl border-2 border-[#0b6e4f]/20 dark:border-[#138a63]/30 animate-radar-ring [animation-delay:0.85s]"
+            aria-hidden="true"
+          />
+          <div
+            className="absolute inset-1 rounded-3xl bg-[#0b6e4f]/10 dark:bg-[#138a63]/20 animate-pulse"
             aria-hidden="true"
           />
           <div className="relative z-10">
@@ -227,7 +271,9 @@ export function ChatWorkspace({
   return (
     <section
       aria-label="Anonymous chat room"
-      className="w-full max-w-[760px] h-[calc(100dvh-5.5rem)] sm:h-[min(700px,calc(100dvh-6rem))] bg-white dark:bg-[#121918] border border-[#dce4e1] dark:border-[#222e2b] rounded-3xl shadow-[0_18px_50px_-12px_rgba(12,35,28,0.08)] dark:shadow-[0_20px_50px_-12px_rgba(0,0,0,0.5)] flex flex-col overflow-hidden"
+      className={`${
+        isSkipping ? 'animate-skip-out pointer-events-none' : 'animate-view-enter'
+      } w-full max-w-[760px] h-[calc(100dvh-5.5rem)] sm:h-[min(700px,calc(100dvh-6rem))] bg-white dark:bg-[#121918] border border-[#dce4e1] dark:border-[#222e2b] rounded-3xl shadow-[0_18px_50px_-12px_rgba(12,35,28,0.08)] dark:shadow-[0_20px_50px_-12px_rgba(0,0,0,0.5)] flex flex-col overflow-hidden`}
     >
       {/* Chat Header */}
       <header className="px-4 sm:px-5 py-3 border-b border-[#e5ece9] dark:border-[#1f2b28] flex items-center justify-between gap-3 shrink-0 bg-white/95 dark:bg-[#121918]/95">
@@ -254,40 +300,55 @@ export function ChatWorkspace({
             <button
               type="button"
               onClick={onOpenReport}
+              disabled={isSkipping}
               aria-label="Report stranger"
-              className="min-h-[40px] px-3 rounded-xl border border-[#e2e8e6] dark:border-[#263430] text-xs font-medium text-[#526962] dark:text-[#a8bdb6] hover:text-[#b91c1c] dark:hover:text-[#f87171] hover:border-[#fca5a5] dark:hover:border-[#7f1d1d] inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+              className="min-h-[40px] px-3 rounded-xl border border-[#e2e8e6] dark:border-[#263430] text-xs font-medium text-[#526962] dark:text-[#a8bdb6] hover:text-[#b91c1c] dark:hover:text-[#f87171] hover:border-[#fca5a5] dark:hover:border-[#7f1d1d] inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
             >
               <Flag className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Report</span>
+              <span className="hidden sm:inline">Report</span>
             </button>
           )}
 
           {chatPhase === 'connected' ? (
-            <button
-              type="button"
-              onClick={() => {
-                if (!confirmLeave) {
-                  setConfirmLeave(true);
-                } else {
-                  setConfirmLeave(false);
-                  stopTypingSignal();
-                  onLeaveChat();
-                }
-              }}
-              className={`min-h-[40px] px-3.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
-                confirmLeave
-                  ? 'bg-[#b91c1c] hover:bg-[#991b1b] text-white'
-                  : 'bg-[#eef3f1] hover:bg-[#e1eae7] dark:bg-[#1c2623] dark:hover:bg-[#24322e] text-[#1c332c] dark:text-[#e1ece8]'
-              }`}
-            >
-              <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>{confirmLeave ? 'Sure? Leave' : 'Leave'}</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => triggerSmoothTransition(onSkipChat)}
+                disabled={isSkipping}
+                className="min-h-[40px] px-3.5 rounded-xl bg-[#0b6e4f] hover:bg-[#08583f] active:scale-[0.97] dark:bg-[#138a63] dark:hover:bg-[#169e72] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap disabled:opacity-60"
+              >
+                <SkipForward className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Skip</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isSkipping}
+                onClick={() => {
+                  if (!confirmLeave) {
+                    setConfirmLeave(true);
+                  } else {
+                    setConfirmLeave(false);
+                    stopTypingSignal();
+                    onLeaveChat();
+                  }
+                }}
+                className={`min-h-[40px] px-3.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50 ${
+                  confirmLeave
+                    ? 'bg-[#b91c1c] hover:bg-[#991b1b] text-white'
+                    : 'bg-[#eef3f1] hover:bg-[#e1eae7] dark:bg-[#1c2623] dark:hover:bg-[#24322e] text-[#1c332c] dark:text-[#e1ece8]'
+                }`}
+              >
+                <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>{confirmLeave ? 'Sure? Leave' : 'Leave'}</span>
+              </button>
+            </>
           ) : (
             <button
               type="button"
-              onClick={onFindNew}
-              className="min-h-[40px] px-3.5 rounded-xl bg-[#0b6e4f] hover:bg-[#08583f] dark:bg-[#138a63] dark:hover:bg-[#169e72] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+              onClick={() => triggerSmoothTransition(onFindNew)}
+              disabled={isSkipping}
+              className="min-h-[40px] px-3.5 rounded-xl bg-[#0b6e4f] hover:bg-[#08583f] active:scale-[0.97] dark:bg-[#138a63] dark:hover:bg-[#169e72] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap disabled:opacity-60"
             >
               <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
               <span>New chat</span>
@@ -331,7 +392,7 @@ export function ChatWorkspace({
         {messages.map((msg) => {
           if (msg.sender === 'system') {
             return (
-              <div key={msg.id} className="py-1.5 flex justify-center">
+              <div key={msg.id} className="animate-msg-in py-1.5 flex justify-center">
                 <p className="text-xs text-center text-[#5c736c] dark:text-[#8ea39c] max-w-md px-3">
                   {msg.text}
                 </p>
@@ -343,7 +404,7 @@ export function ChatWorkspace({
           return (
             <div
               key={msg.id}
-              className={`flex flex-col ${isYou ? 'items-end' : 'items-start'}`}
+              className={`animate-msg-in flex flex-col ${isYou ? 'items-end' : 'items-start'}`}
             >
               <div
                 className={`max-w-[82%] sm:max-w-[72%] rounded-2xl px-4 py-2.5 text-[15px] leading-relaxed whitespace-pre-wrap break-words ${
@@ -362,7 +423,7 @@ export function ChatWorkspace({
         })}
 
         {partnerTyping && chatPhase === 'connected' && (
-          <div className="flex items-start">
+          <div className="animate-msg-in flex items-start">
             <div className="bg-white dark:bg-[#18221f] border border-[#dfe7e4] dark:border-[#24322e] rounded-2xl rounded-bl-md px-4 py-2.5 text-xs text-[#526962] dark:text-[#9cb2ab]">
               Stranger is typing...
             </div>
@@ -408,8 +469,9 @@ export function ChatWorkspace({
         <div className="p-4 border-t border-[#e5ece9] dark:border-[#1f2b28] bg-white dark:bg-[#121918] flex flex-wrap items-center justify-center gap-3 shrink-0">
           <button
             type="button"
-            onClick={onFindNew}
-            className="min-h-[44px] px-6 py-2.5 rounded-2xl bg-[#0b6e4f] hover:bg-[#08583f] dark:bg-[#138a63] dark:hover:bg-[#169e72] text-white font-display font-semibold text-sm inline-flex items-center gap-2 transition-colors cursor-pointer"
+            onClick={() => triggerSmoothTransition(onFindNew)}
+            disabled={isSkipping}
+            className="min-h-[44px] px-6 py-2.5 rounded-2xl bg-[#0b6e4f] hover:bg-[#08583f] active:scale-[0.98] dark:bg-[#138a63] dark:hover:bg-[#169e72] text-white font-display font-semibold text-sm inline-flex items-center gap-2 transition-all cursor-pointer disabled:opacity-60"
           >
             <RefreshCw className="w-4 h-4" aria-hidden="true" />
             <span>Find a new stranger</span>
@@ -417,7 +479,8 @@ export function ChatWorkspace({
           <button
             type="button"
             onClick={onBackHome}
-            className="min-h-[44px] px-5 py-2.5 rounded-2xl border border-[#cfd9d6] dark:border-[#263430] text-sm font-medium text-[#2c443d] dark:text-[#c7d6d1] hover:bg-[#f2f6f5] dark:hover:bg-[#192320] transition-colors cursor-pointer"
+            disabled={isSkipping}
+            className="min-h-[44px] px-5 py-2.5 rounded-2xl border border-[#cfd9d6] dark:border-[#263430] text-sm font-medium text-[#2c443d] dark:text-[#c7d6d1] hover:bg-[#f2f6f5] dark:hover:bg-[#192320] transition-colors cursor-pointer disabled:opacity-60"
           >
             Back to home
           </button>

@@ -73,6 +73,10 @@ export default function App() {
     socket.joinQueue(scope, topic);
   };
 
+  const handleSkipChat = () => {
+    socket.skipChat(scope, topic);
+  };
+
   const handleBroadenSearch = () => {
     setScope('open');
     setTopic('');
@@ -131,6 +135,7 @@ export default function App() {
             onSendMessage={socket.sendMessage}
             onSendTyping={socket.sendTyping}
             onLeaveChat={socket.leaveChat}
+            onSkipChat={handleSkipChat}
             onFindNew={handleFindNew}
             onBackHome={handleBackHome}
             onOpenReport={() => setReportModalOpen(true)}

@@ -15,6 +15,7 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
+import firebaseConfig from '../../firebase-applet-config.json';
 import {
   db,
   handleFirestoreError,
@@ -42,6 +43,7 @@ interface UseStrangerSocketReturn {
   sendMessage: (text: string) => boolean;
   sendTyping: (isTyping: boolean) => void;
   leaveChat: () => void;
+  skipChat: (scope: MatchScope, topic: string) => void;
   reportChat: (reason: string, details: string) => void;
   resetToIdle: () => void;
   clearChatError: () => void;
@@ -54,10 +56,14 @@ interface QueueCandidate {
   enqueuedAtMs: number;
 }
 
-const PRESENCE_STALE_MS = 45_000;
-const PRESENCE_HEARTBEAT_MS = 18_000;
-const QUEUE_STALE_MS = 90_000;
+const PRESENCE_STALE_MS = 18_000;
+const PRESENCE_HEARTBEAT_MS = 8_000;
+const PRESENCE_PURGE_MS = 28_000;
+const QUEUE_STALE_MS = 60_000;
 const FALLBACK_WAIT_MS = 3_000;
+const SKIP_AVOID_MS = 12_000;
+
+const FIRESTORE_REST_BASE = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents`;
 
 function normalizeTopic(raw: string): string {
   return raw
@@ -83,36 +89,45 @@ function pickBestCandidate(
   myTopic: string,
   myEnqueuedAtMs: number,
   now: number,
+  avoidSessionId: string | null,
 ): QueueCandidate | null {
   if (candidates.length === 0) return null;
 
+  const preferredPool = avoidSessionId
+    ? candidates.filter((c) => c.sessionId !== avoidSessionId)
+    : candidates;
+  const searchPool = preferredPool.length > 0 ? preferredPool : candidates;
+
   // 1. Exact scope + exact topic
   if (myTopic) {
-    const exact = candidates.find((c) => c.scope === myScope && c.topic === myTopic);
+    const exact = searchPool.find((c) => c.scope === myScope && c.topic === myTopic);
     if (exact) return exact;
-    // 2. Same scope untagged
-    const sameUntagged = candidates.find((c) => c.scope === myScope && !c.topic);
+    const sameUntagged = searchPool.find((c) => c.scope === myScope && !c.topic);
     if (sameUntagged) return sameUntagged;
   } else {
-    // 1. Same scope untagged
-    const sameUntagged = candidates.find((c) => c.scope === myScope && !c.topic);
+    const sameUntagged = searchPool.find((c) => c.scope === myScope && !c.topic);
     if (sameUntagged) return sameUntagged;
-    // 2. Any in same scope
-    const sameAny = candidates.find((c) => c.scope === myScope);
+    const sameAny = searchPool.find((c) => c.scope === myScope);
     if (sameAny) return sameAny;
-    // 3. Open Match also immediately matches untagged campus users
     if (myScope === 'open') {
-      const campusUntagged = candidates.find((c) => c.scope === 'campus' && !c.topic);
+      const campusUntagged = searchPool.find((c) => c.scope === 'campus' && !c.topic);
       if (campusUntagged) return campusUntagged;
     }
   }
 
   // 4. Progressive fallback: anyone waiting >= 3s (or if we have waited >= 3s)
   const iWaited = now - myEnqueuedAtMs >= FALLBACK_WAIT_MS;
-  const fallback = candidates.find(
+  const fallback = searchPool.find(
     (c) => iWaited || now - c.enqueuedAtMs >= FALLBACK_WAIT_MS,
   );
-  return fallback ?? null;
+  if (fallback) return fallback;
+
+  // If the only person waiting is the skipped partner and we waited >= 3s, allow rematch
+  if (avoidSessionId && preferredPool.length === 0 && iWaited) {
+    return candidates[0] ?? null;
+  }
+
+  return null;
 }
 
 export function useStrangerSocket(): UseStrangerSocketReturn {
@@ -130,10 +145,12 @@ export function useStrangerSocket(): UseStrangerSocketReturn {
   const sessionIdRef = useRef<string>(makeSafeId('ses'));
   const mountedRef = useRef<boolean>(true);
   const chatPhaseRef = useRef<ChatPhase>('idle');
-  const activeRoomRef = useRef<{ roomId: string; role: 'A' | 'B' } | null>(null);
+  const activeRoomRef = useRef<{ roomId: string; role: 'A' | 'B'; partnerId: string } | null>(null);
+  const skippedPartnerRef = useRef<{ id: string; until: number } | null>(null);
   const introMessageRef = useRef<ChatMessage | null>(null);
   const messagesRef = useRef<ChatMessage[]>([]);
   const presenceDocsRef = useRef<Array<{ id: string; lastSeenMs: number }>>([]);
+  const lastPruneMsRef = useRef<number>(0);
 
   const queueUnsubRef = useRef<(() => void) | null>(null);
   const roomUnsubRef = useRef<(() => void) | null>(null);
@@ -188,13 +205,13 @@ export function useStrangerSocket(): UseStrangerSocketReturn {
   }, []);
 
   const attachRoom = useCallback(
-    (roomId: string, scope: MatchScope, topic: string, initialRole: 'A' | 'B') => {
+    (roomId: string, scope: MatchScope, topic: string, initialRole: 'A' | 'B', partnerId = '') => {
       if (!mountedRef.current) return;
       stopQueueListeners();
       stopRoomListeners();
 
       const sessionId = sessionIdRef.current;
-      activeRoomRef.current = { roomId, role: initialRole };
+      activeRoomRef.current = { roomId, role: initialRole, partnerId };
 
       const introText = topic
         ? `Connected to a stranger interested in "${topic}". Say hi!`
@@ -241,13 +258,14 @@ export function useStrangerSocket(): UseStrangerSocketReturn {
             leftBy?: string;
             typingA?: boolean;
             typingB?: boolean;
-            scope?: MatchScope;
-            topic?: string;
           };
 
           const myRole: 'A' | 'B' = data.participantA === sessionId ? 'A' : 'B';
+          const resolvedPartnerId =
+            myRole === 'A' ? (data.participantB || '') : (data.participantA || '');
           if (activeRoomRef.current) {
             activeRoomRef.current.role = myRole;
+            activeRoomRef.current.partnerId = resolvedPartnerId;
           }
           setPartnerTyping(myRole === 'A' ? Boolean(data.typingB) : Boolean(data.typingA));
 
@@ -264,7 +282,6 @@ export function useStrangerSocket(): UseStrangerSocketReturn {
                 ...prev,
                 makeSystemMessage('Stranger has left the chat. This chat has been cleared.'),
               ]);
-              // Both participants have now observed end -> purge room & messages completely
               void purgeRoomDocs(roomId);
             }
           }
@@ -312,16 +329,42 @@ export function useStrangerSocket(): UseStrangerSocketReturn {
     [purgeRoomDocs, stopQueueListeners, stopRoomListeners],
   );
 
-  // Presence & connection lifecycle
+  // Real-time accurate presence & unload cleanup
   useEffect(() => {
     mountedRef.current = true;
     const sessionId = sessionIdRef.current;
     const presenceRef = doc(db, 'presence', sessionId);
+    let ownPresenceRegistered = false;
 
     const recomputeOnlineCount = () => {
-      const cutoff = Date.now() - PRESENCE_STALE_MS;
-      const active = presenceDocsRef.current.filter((d) => d.lastSeenMs >= cutoff).length;
-      setOnlineCount(Math.max(1, active));
+      const now = Date.now();
+      const cutoff = now - PRESENCE_STALE_MS;
+      const activeIds = new Set<string>();
+      const staleIds: string[] = [];
+
+      for (const entry of presenceDocsRef.current) {
+        if (entry.lastSeenMs >= cutoff) {
+          activeIds.add(entry.id);
+        } else if (now - entry.lastSeenMs >= PRESENCE_PURGE_MS) {
+          staleIds.push(entry.id);
+        }
+      }
+
+      if (ownPresenceRegistered) {
+        activeIds.add(sessionId);
+      }
+
+      setOnlineCount(activeIds.size);
+
+      // Opportunistically purge expired crashed-tab presence docs once every 30s
+      if (staleIds.length > 0 && now - lastPruneMsRef.current > 30_000) {
+        lastPruneMsRef.current = now;
+        const batch = writeBatch(db);
+        for (const id of staleIds.slice(0, 10)) {
+          batch.delete(doc(db, 'presence', id));
+        }
+        void batch.commit().catch(() => {});
+      }
     };
 
     const writePresence = async () => {
@@ -332,9 +375,11 @@ export function useStrangerSocket(): UseStrangerSocketReturn {
           lastSeenMs: Date.now(),
           updatedAt: serverTimestamp(),
         });
+        ownPresenceRegistered = true;
         if (mountedRef.current) {
           setServerUnavailable(false);
           setWsStatus('connected');
+          recomputeOnlineCount();
         }
       } catch (error) {
         if (mountedRef.current) {
@@ -361,12 +406,19 @@ export function useStrangerSocket(): UseStrangerSocketReturn {
       if (presenceDocsRef.current.length > 0) {
         recomputeOnlineCount();
       }
-    }, 10_000);
+    }, 5_000);
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void writePresence();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
 
     const presenceQuery = query(
       collection(db, 'presence'),
       where('active', '==', true),
-      limit(100),
+      limit(500),
     );
 
     const unsubPresence = onSnapshot(
@@ -387,7 +439,22 @@ export function useStrangerSocket(): UseStrangerSocketReturn {
       },
     );
 
+    let exitSent = false;
     const cleanupOnExit = () => {
+      ownPresenceRegistered = false;
+      if (exitSent) return;
+      exitSent = true;
+      const keyParam = `key=${encodeURIComponent(firebaseConfig.apiKey)}`;
+      // Keepalive REST delete ensures closing a tab removes presence immediately
+      void fetch(
+        `${FIRESTORE_REST_BASE}/presence/${encodeURIComponent(sessionId)}?${keyParam}`,
+        { method: 'DELETE', keepalive: true },
+      ).catch(() => {});
+      void fetch(
+        `${FIRESTORE_REST_BASE}/queue/${encodeURIComponent(sessionId)}?${keyParam}`,
+        { method: 'DELETE', keepalive: true },
+      ).catch(() => {});
+
       void deleteDoc(presenceRef).catch(() => {});
       void deleteDoc(doc(db, 'queue', sessionId)).catch(() => {});
       if (activeRoomRef.current) {
@@ -402,10 +469,13 @@ export function useStrangerSocket(): UseStrangerSocketReturn {
       }
     };
 
+    window.addEventListener('beforeunload', cleanupOnExit);
     window.addEventListener('pagehide', cleanupOnExit);
 
     return () => {
       mountedRef.current = false;
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('beforeunload', cleanupOnExit);
       window.removeEventListener('pagehide', cleanupOnExit);
       window.clearInterval(heartbeatTimer);
       window.clearInterval(staleRecomputeTimer);
@@ -422,7 +492,7 @@ export function useStrangerSocket(): UseStrangerSocketReturn {
       myScope: MatchScope,
       myTopic: string,
       alsoUpdateMyTicket: boolean,
-    ): Promise<{ roomId: string; scope: MatchScope; topic: string } | null> => {
+    ): Promise<{ roomId: string; scope: MatchScope; topic: string; partnerId: string } | null> => {
       const sessionId = sessionIdRef.current;
       const roomId = makeSafeId('room');
       const effectiveScope: MatchScope = candidate.scope === myScope ? myScope : 'open';
@@ -473,7 +543,12 @@ export function useStrangerSocket(): UseStrangerSocketReturn {
         });
 
         if (matched) {
-          return { roomId, scope: effectiveScope, topic: effectiveTopic };
+          return {
+            roomId,
+            scope: effectiveScope,
+            topic: effectiveTopic,
+            partnerId: candidate.sessionId,
+          };
         }
         return null;
       } catch {
@@ -486,11 +561,22 @@ export function useStrangerSocket(): UseStrangerSocketReturn {
   const fetchWaitingCandidates = useCallback(async (): Promise<QueueCandidate[]> => {
     const sessionId = sessionIdRef.current;
     const now = Date.now();
+    const presenceCutoff = now - PRESENCE_STALE_MS;
+    const hasPresenceSnapshot = presenceDocsRef.current.length > 0;
+    const activePresenceIds = new Set<string>();
+    for (const p of presenceDocsRef.current) {
+      if (p.lastSeenMs >= presenceCutoff) {
+        activePresenceIds.add(p.id);
+      }
+    }
+
     try {
       const snap = await getDocs(
         query(collection(db, 'queue'), where('status', '==', 'waiting'), limit(25)),
       );
       const list: QueueCandidate[] = [];
+      const deadQueueRefs: Array<ReturnType<typeof doc>> = [];
+
       for (const d of snap.docs) {
         if (d.id === sessionId) continue;
         const data = d.data() as {
@@ -499,15 +585,38 @@ export function useStrangerSocket(): UseStrangerSocketReturn {
           topic?: string;
           enqueuedAtMs?: number;
         };
+        const candidateId = data.sessionId || d.id;
         const enqueuedAtMs = Number(data.enqueuedAtMs || 0);
-        if (now - enqueuedAtMs > QUEUE_STALE_MS) continue;
+        const ageMs = now - enqueuedAtMs;
+
+        // Ignore expired queue tickets or tickets whose session is no longer online
+        if (ageMs > QUEUE_STALE_MS) {
+          deadQueueRefs.push(d.ref);
+          continue;
+        }
+        if (hasPresenceSnapshot && !activePresenceIds.has(candidateId) && ageMs > 5_000) {
+          if (ageMs > 20_000) {
+            deadQueueRefs.push(d.ref);
+          }
+          continue;
+        }
+
         list.push({
-          sessionId: data.sessionId || d.id,
+          sessionId: candidateId,
           scope: data.scope === 'campus' ? 'campus' : 'open',
           topic: data.topic || '',
           enqueuedAtMs,
         });
       }
+
+      if (deadQueueRefs.length > 0) {
+        const batch = writeBatch(db);
+        for (const ref of deadQueueRefs.slice(0, 10)) {
+          batch.delete(ref);
+        }
+        void batch.commit().catch(() => {});
+      }
+
       return list;
     } catch (error) {
       handleFirestoreError(error, OperationType.LIST, 'queue');
@@ -523,6 +632,7 @@ export function useStrangerSocket(): UseStrangerSocketReturn {
       stopQueueListeners();
       stopRoomListeners();
       activeRoomRef.current = null;
+      introMessageRef.current = null;
       searchInfoRef.current = { scope, topic, enqueuedAtMs };
 
       setChatPhase('waiting');
@@ -537,16 +647,21 @@ export function useStrangerSocket(): UseStrangerSocketReturn {
         try {
           await deleteDoc(doc(db, 'queue', sessionId)).catch(() => {});
 
+          const avoidId =
+            skippedPartnerRef.current && skippedPartnerRef.current.until > Date.now()
+              ? skippedPartnerRef.current.id
+              : null;
+
           // Immediate search for waiting partners
           const candidates = await fetchWaitingCandidates();
           const now = Date.now();
           for (let attempt = 0; attempt < 3; attempt++) {
-            const best = pickBestCandidate(candidates, scope, topic, enqueuedAtMs, now);
+            const best = pickBestCandidate(candidates, scope, topic, enqueuedAtMs, now, avoidId);
             if (!best) break;
             const claimed = await tryClaimCandidate(best, scope, topic, false);
             if (claimed) {
               if (!mountedRef.current || chatPhaseRef.current !== 'waiting') return;
-              attachRoom(claimed.roomId, claimed.scope, claimed.topic, 'B');
+              attachRoom(claimed.roomId, claimed.scope, claimed.topic, 'B', claimed.partnerId);
               return;
             }
             const idx = candidates.findIndex((c) => c.sessionId === best.sessionId);
@@ -600,10 +715,20 @@ export function useStrangerSocket(): UseStrangerSocketReturn {
               if (!mountedRef.current || chatPhaseRef.current !== 'waiting') return;
               const waiting = await fetchWaitingCandidates();
               const checkNow = Date.now();
-              const candidate = pickBestCandidate(waiting, scope, topic, enqueuedAtMs, checkNow);
+              const curAvoidId =
+                skippedPartnerRef.current && skippedPartnerRef.current.until > checkNow
+                  ? skippedPartnerRef.current.id
+                  : null;
+              const candidate = pickBestCandidate(
+                waiting,
+                scope,
+                topic,
+                enqueuedAtMs,
+                checkNow,
+                curAvoidId,
+              );
               if (!candidate) return;
 
-              // Deterministic tie-breaker prevents simultaneous collision
               const canInitiate =
                 sessionId < candidate.sessionId || checkNow - candidate.enqueuedAtMs >= 5000;
               if (!canInitiate) return;
@@ -612,7 +737,7 @@ export function useStrangerSocket(): UseStrangerSocketReturn {
               if (claimed && mountedRef.current && chatPhaseRef.current === 'waiting') {
                 stopQueueListeners();
                 void deleteDoc(myQueueRef).catch(() => {});
-                attachRoom(claimed.roomId, claimed.scope, claimed.topic, 'B');
+                attachRoom(claimed.roomId, claimed.scope, claimed.topic, 'B', claimed.partnerId);
               }
             })();
           }, 2_000);
@@ -700,6 +825,35 @@ export function useStrangerSocket(): UseStrangerSocketReturn {
       }).catch(() => {});
     }
   }, [stopRoomListeners]);
+
+  const skipChat = useCallback(
+    (scope: MatchScope, topic: string) => {
+      const room = activeRoomRef.current;
+      const sessionId = sessionIdRef.current;
+      if (room?.partnerId) {
+        skippedPartnerRef.current = {
+          id: room.partnerId,
+          until: Date.now() + SKIP_AVOID_MS,
+        };
+      }
+      stopRoomListeners();
+      activeRoomRef.current = null;
+      setPartnerTyping(false);
+
+      if (room) {
+        void updateDoc(doc(db, 'rooms', room.roomId), {
+          status: 'ended',
+          leftBy: sessionId,
+          typingA: false,
+          typingB: false,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
+
+      joinQueue(scope, topic);
+    },
+    [joinQueue, stopRoomListeners],
+  );
 
   const reportChat = useCallback(
     (reason: string, details: string) => {
@@ -789,6 +943,7 @@ export function useStrangerSocket(): UseStrangerSocketReturn {
     sendMessage,
     sendTyping,
     leaveChat,
+    skipChat,
     reportChat,
     resetToIdle,
     clearChatError,

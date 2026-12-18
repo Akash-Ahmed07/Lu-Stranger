@@ -40,7 +40,7 @@ export function RulesGateCard({
   return (
     <section
       aria-labelledby="rules-heading"
-      className="w-full max-w-[480px] flex flex-col gap-3"
+      className="animate-view-enter w-full max-w-[480px] flex flex-col gap-3"
     >
       <div className="flex items-center gap-2">
         <button

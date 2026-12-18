@@ -18,7 +18,7 @@ export function LandingCard({
   return (
     <section
       aria-labelledby="landing-heading"
-      className="w-full max-w-[440px] bg-white dark:bg-[#121918] border border-[#dce4e1] dark:border-[#222e2b] rounded-3xl p-7 sm:p-9 shadow-[0_18px_50px_-12px_rgba(12,35,28,0.08)] dark:shadow-[0_20px_50px_-12px_rgba(0,0,0,0.45)] flex flex-col items-center text-center"
+      className="animate-view-enter w-full max-w-[440px] bg-white dark:bg-[#121918] border border-[#dce4e1] dark:border-[#222e2b] rounded-3xl p-7 sm:p-9 shadow-[0_18px_50px_-12px_rgba(12,35,28,0.08)] dark:shadow-[0_20px_50px_-12px_rgba(0,0,0,0.45)] flex flex-col items-center text-center"
     >
       <LuLogo size="lg" />
 
