@@ -185,7 +185,7 @@ export function ChatWorkspace({
 
         {serverUnavailable ? (
           <p className="mt-2 text-xs text-[#b91c1c] dark:text-[#f87171] max-w-[34ch]">
-            Could not reach the real-time server. Make sure the Node server is running, retrying
+            Could not reach the real-time match service. Check your connection, retrying
             automatically...
           </p>
         ) : (

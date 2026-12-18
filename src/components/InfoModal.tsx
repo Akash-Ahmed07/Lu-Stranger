@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { CheckCircle2, X } from 'lucide-react';
+import { submitAnonymousFeedback } from '../firebase';
 import type { InfoModalType } from '../types/chat';
 
 interface InfoModalProps {
@@ -34,20 +35,15 @@ export function InfoModal({ type, onClose }: InfoModalProps) {
 
     setSubmitting(true);
     try {
-      const res = await fetch('/api/feedback', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ category, message: message.trim() }),
-      });
-      const data = (await res.json()) as { ok?: boolean; error?: string };
-      if (!res.ok || !data.ok) {
-        setError(data.error || 'Could not send feedback right now.');
+      const result = await submitAnonymousFeedback(category, message.trim());
+      if (!result.ok) {
+        setError(result.error);
       } else {
         setSubmitted(true);
         setMessage('');
       }
     } catch {
-      setError('Network error while sending feedback.');
+      setError('Unable to send feedback right now.');
     } finally {
       setSubmitting(false);
     }

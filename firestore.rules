@@ -1,0 +1,236 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 6 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidScope(scope) {
+      return scope == 'campus' || scope == 'open';
+    }
+
+    function isValidPresenceSession(data, sessionId) {
+      return data.keys().hasAll(['sessionId', 'active', 'lastSeenMs', 'updatedAt'])
+        && data.keys().hasOnly(['sessionId', 'active', 'lastSeenMs', 'updatedAt'])
+        && data.sessionId == sessionId
+        && isValidId(data.sessionId)
+        && data.active == true
+        && data.lastSeenMs is number
+        && data.lastSeenMs > 0
+        && data.updatedAt == request.time;
+    }
+
+    function isValidQueueTicket(data, sessionId) {
+      return data.keys().hasAll(['sessionId', 'scope', 'topic', 'status', 'roomId', 'enqueuedAtMs', 'updatedAt'])
+        && data.keys().hasOnly(['sessionId', 'scope', 'topic', 'status', 'roomId', 'enqueuedAtMs', 'updatedAt'])
+        && data.sessionId == sessionId
+        && isValidId(data.sessionId)
+        && isValidScope(data.scope)
+        && data.topic is string
+        && data.topic.size() <= 24
+        && (data.status == 'waiting' || data.status == 'matched')
+        && data.roomId is string
+        && data.roomId.size() <= 64
+        && data.enqueuedAtMs is number
+        && data.enqueuedAtMs > 0
+        && data.updatedAt == request.time;
+    }
+
+    function isValidChatRoom(data, roomId) {
+      return data.keys().hasAll([
+        'roomId',
+        'participantA',
+        'participantB',
+        'scope',
+        'topic',
+        'status',
+        'leftBy',
+        'typingA',
+        'typingB',
+        'createdAt',
+        'updatedAt'
+      ])
+        && data.keys().hasOnly([
+          'roomId',
+          'participantA',
+          'participantB',
+          'scope',
+          'topic',
+          'status',
+          'leftBy',
+          'typingA',
+          'typingB',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.roomId == roomId
+        && isValidId(data.roomId)
+        && isValidId(data.participantA)
+        && isValidId(data.participantB)
+        && data.participantA != data.participantB
+        && isValidScope(data.scope)
+        && data.topic is string
+        && data.topic.size() <= 24
+        && (data.status == 'active' || data.status == 'ended')
+        && data.leftBy is string
+        && data.leftBy.size() <= 64
+        && data.typingA is bool
+        && data.typingB is bool
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidChatMessage(data, messageId) {
+      return data.keys().hasAll(['id', 'senderId', 'text', 'clientMsgId', 'createdAtMs', 'createdAt'])
+        && data.keys().hasOnly(['id', 'senderId', 'text', 'clientMsgId', 'createdAtMs', 'createdAt'])
+        && data.id == messageId
+        && isValidId(data.id)
+        && isValidId(data.senderId)
+        && data.text is string
+        && data.text.size() >= 1
+        && data.text.size() <= 1000
+        && data.clientMsgId is string
+        && data.clientMsgId.size() <= 64
+        && data.createdAtMs is number
+        && data.createdAtMs > 0
+        && data.createdAt == request.time;
+    }
+
+    function isValidSafetyReport(data, reportId) {
+      return data.keys().hasAll(['reportId', 'roomId', 'reporterId', 'reason', 'details', 'transcript', 'createdAt'])
+        && data.keys().hasOnly(['reportId', 'roomId', 'reporterId', 'reason', 'details', 'transcript', 'createdAt'])
+        && data.reportId == reportId
+        && isValidId(data.reportId)
+        && isValidId(data.roomId)
+        && isValidId(data.reporterId)
+        && data.reason is string
+        && data.reason.size() >= 2
+        && data.reason.size() <= 80
+        && data.details is string
+        && data.details.size() <= 400
+        && data.transcript is list
+        && data.transcript.size() <= 250
+        && (data.transcript.size() == 0 || data.transcript[0] is map)
+        && data.createdAt == request.time;
+    }
+
+    function isValidFeedbackItem(data, feedbackId) {
+      return data.keys().hasAll(['id', 'category', 'message', 'createdAt'])
+        && data.keys().hasOnly(['id', 'category', 'message', 'createdAt'])
+        && data.id == feedbackId
+        && isValidId(data.id)
+        && data.category is string
+        && data.category.size() >= 2
+        && data.category.size() <= 40
+        && data.message is string
+        && data.message.size() >= 3
+        && data.message.size() <= 500
+        && data.createdAt == request.time;
+    }
+
+    // Startup connection check document
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // Ephemeral online presence heartbeats
+    match /presence/{sessionId} {
+      allow get: if isValidId(sessionId);
+      allow list: if resource.data.active == true;
+      allow create, update: if isValidId(sessionId) && isValidPresenceSession(incoming(), sessionId);
+      allow delete: if isValidId(sessionId);
+    }
+
+    // Ephemeral anonymous matchmaking queue
+    match /queue/{sessionId} {
+      allow get: if isValidId(sessionId);
+      allow list: if resource.data.status == 'waiting';
+      allow create: if isValidId(sessionId)
+        && isValidQueueTicket(incoming(), sessionId)
+        && incoming().status == 'waiting'
+        && incoming().roomId == '';
+      allow update: if isValidId(sessionId)
+        && isValidQueueTicket(incoming(), sessionId)
+        && existing().status == 'waiting'
+        && incoming().sessionId == existing().sessionId
+        && incoming().scope == existing().scope
+        && incoming().topic == existing().topic
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'roomId', 'enqueuedAtMs', 'updatedAt']);
+      allow delete: if isValidId(sessionId);
+    }
+
+    // Ephemeral 1-on-1 chat rooms (no collection listing allowed)
+    match /rooms/{roomId} {
+      allow get: if isValidId(roomId);
+      allow list: if false;
+      allow create: if isValidId(roomId)
+        && isValidChatRoom(incoming(), roomId)
+        && incoming().status == 'active'
+        && incoming().leftBy == ''
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(roomId)
+        && isValidChatRoom(incoming(), roomId)
+        && existing().status == 'active'
+        && incoming().roomId == existing().roomId
+        && incoming().participantA == existing().participantA
+        && incoming().participantB == existing().participantB
+        && incoming().scope == existing().scope
+        && incoming().topic == existing().topic
+        && incoming().createdAt == existing().createdAt
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['typingA', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['typingB', 'updatedAt'])
+          || (
+            incoming().status == 'ended'
+            && isValidId(incoming().leftBy)
+            && (incoming().leftBy == existing().participantA || incoming().leftBy == existing().participantB)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'leftBy', 'typingA', 'typingB', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(roomId);
+
+      match /messages/{messageId} {
+        allow get: if isValidId(roomId) && isValidId(messageId);
+        allow list: if isValidId(roomId) && exists(/databases/$(database)/documents/rooms/$(roomId));
+        allow create: if isValidId(roomId)
+          && isValidId(messageId)
+          && isValidChatMessage(incoming(), messageId)
+          && exists(/databases/$(database)/documents/rooms/$(roomId))
+          && get(/databases/$(database)/documents/rooms/$(roomId)).data.status == 'active'
+          && (
+            incoming().senderId == get(/databases/$(database)/documents/rooms/$(roomId)).data.participantA
+            || incoming().senderId == get(/databases/$(database)/documents/rooms/$(roomId)).data.participantB
+          );
+        allow update: if false;
+        allow delete: if isValidId(roomId) && isValidId(messageId);
+      }
+    }
+
+    // Write-only safety reports
+    match /reports/{reportId} {
+      allow read, update, delete: if false;
+      allow create: if isValidId(reportId) && isValidSafetyReport(incoming(), reportId);
+    }
+
+    // Write-only anonymous feedback
+    match /feedback/{feedbackId} {
+      allow read, update, delete: if false;
+      allow create: if isValidId(feedbackId) && isValidFeedbackItem(incoming(), feedbackId);
+    }
+  }
+}

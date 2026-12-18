@@ -1,0 +1,129 @@
+{
+  "entities": {
+    "PresenceSession": {
+      "title": "PresenceSession",
+      "description": "Ephemeral active browser heartbeat used only to compute live online stranger count.",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 8, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "active": { "type": "boolean" },
+        "lastSeenMs": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["sessionId", "active", "lastSeenMs", "updatedAt"]
+    },
+    "QueueTicket": {
+      "title": "QueueTicket",
+      "description": "Anonymous matchmaking ticket waiting to be paired with another stranger.",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 8, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "scope": { "type": "string", "enum": ["campus", "open"] },
+        "topic": { "type": "string", "maxLength": 24 },
+        "status": { "type": "string", "enum": ["waiting", "matched"] },
+        "roomId": { "type": "string", "maxLength": 64 },
+        "enqueuedAtMs": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["sessionId", "scope", "topic", "status", "roomId", "enqueuedAtMs", "updatedAt"]
+    },
+    "ChatRoom": {
+      "title": "ChatRoom",
+      "description": "Ephemeral 1-on-1 chat room purged once both participants leave.",
+      "type": "object",
+      "properties": {
+        "roomId": { "type": "string", "minLength": 8, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "participantA": { "type": "string", "minLength": 8, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "participantB": { "type": "string", "minLength": 8, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "scope": { "type": "string", "enum": ["campus", "open"] },
+        "topic": { "type": "string", "maxLength": 24 },
+        "status": { "type": "string", "enum": ["active", "ended"] },
+        "leftBy": { "type": "string", "maxLength": 64 },
+        "typingA": { "type": "boolean" },
+        "typingB": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "roomId",
+        "participantA",
+        "participantB",
+        "scope",
+        "topic",
+        "status",
+        "leftBy",
+        "typingA",
+        "typingB",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Ephemeral text message inside an active chat room.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 4, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderId": { "type": "string", "minLength": 8, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "text": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "clientMsgId": { "type": "string", "maxLength": 64 },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "senderId", "text", "clientMsgId", "createdAtMs", "createdAt"]
+    },
+    "SafetyReport": {
+      "title": "SafetyReport",
+      "description": "Abuse report transcript preserved only when a participant reports a chat.",
+      "type": "object",
+      "properties": {
+        "reportId": { "type": "string", "minLength": 6, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "roomId": { "type": "string", "minLength": 8, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reporterId": { "type": "string", "minLength": 8, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reason": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "details": { "type": "string", "maxLength": 400 },
+        "transcript": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["reportId", "roomId", "reporterId", "reason", "details", "transcript", "createdAt"]
+    },
+    "FeedbackItem": {
+      "title": "FeedbackItem",
+      "description": "Anonymous user feedback submitted from the footer modal.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 4, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "category": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "message": { "type": "string", "minLength": 3, "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "category", "message", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/presence/{sessionId}": {
+      "schema": { "$ref": "#/entities/PresenceSession" },
+      "description": "Active browser session heartbeats for live online stranger counts."
+    },
+    "/queue/{sessionId}": {
+      "schema": { "$ref": "#/entities/QueueTicket" },
+      "description": "Waiting anonymous queue tickets for atomic 1-on-1 pairing."
+    },
+    "/rooms/{roomId}": {
+      "schema": { "$ref": "#/entities/ChatRoom" },
+      "description": "Ephemeral 1-on-1 chat room metadata and typing/leave signals."
+    },
+    "/rooms/{roomId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Ephemeral chat messages purged when participants leave."
+    },
+    "/reports/{reportId}": {
+      "schema": { "$ref": "#/entities/SafetyReport" },
+      "description": "Write-only safety reports retained only when submitted."
+    },
+    "/feedback/{feedbackId}": {
+      "schema": { "$ref": "#/entities/FeedbackItem" },
+      "description": "Write-only anonymous feedback messages."
+    }
+  }
+}

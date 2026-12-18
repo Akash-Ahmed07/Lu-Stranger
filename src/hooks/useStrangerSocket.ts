@@ -1,4 +1,27 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDocs,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  runTransaction,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import {
+  db,
+  handleFirestoreError,
+  makeSafeId,
+  OperationType,
+  testConnection,
+} from '../firebase';
 import type { ActiveMatchInfo, ChatMessage, ChatPhase, MatchScope } from '../types/chat';
 
 export type WsStatus = 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
@@ -24,6 +47,27 @@ interface UseStrangerSocketReturn {
   clearChatError: () => void;
 }
 
+interface QueueCandidate {
+  sessionId: string;
+  scope: MatchScope;
+  topic: string;
+  enqueuedAtMs: number;
+}
+
+const PRESENCE_STALE_MS = 45_000;
+const PRESENCE_HEARTBEAT_MS = 18_000;
+const QUEUE_STALE_MS = 90_000;
+const FALLBACK_WAIT_MS = 3_000;
+
+function normalizeTopic(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9\s-]/g, '')
+    .replace(/\s+/g, ' ')
+    .slice(0, 24);
+}
+
 function makeSystemMessage(text: string): ChatMessage {
   return {
     id: `sys_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -31,6 +75,44 @@ function makeSystemMessage(text: string): ChatMessage {
     text,
     timestamp: Date.now(),
   };
+}
+
+function pickBestCandidate(
+  candidates: QueueCandidate[],
+  myScope: MatchScope,
+  myTopic: string,
+  myEnqueuedAtMs: number,
+  now: number,
+): QueueCandidate | null {
+  if (candidates.length === 0) return null;
+
+  // 1. Exact scope + exact topic
+  if (myTopic) {
+    const exact = candidates.find((c) => c.scope === myScope && c.topic === myTopic);
+    if (exact) return exact;
+    // 2. Same scope untagged
+    const sameUntagged = candidates.find((c) => c.scope === myScope && !c.topic);
+    if (sameUntagged) return sameUntagged;
+  } else {
+    // 1. Same scope untagged
+    const sameUntagged = candidates.find((c) => c.scope === myScope && !c.topic);
+    if (sameUntagged) return sameUntagged;
+    // 2. Any in same scope
+    const sameAny = candidates.find((c) => c.scope === myScope);
+    if (sameAny) return sameAny;
+    // 3. Open Match also immediately matches untagged campus users
+    if (myScope === 'open') {
+      const campusUntagged = candidates.find((c) => c.scope === 'campus' && !c.topic);
+      if (campusUntagged) return campusUntagged;
+    }
+  }
+
+  // 4. Progressive fallback: anyone waiting >= 3s (or if we have waited >= 3s)
+  const iWaited = now - myEnqueuedAtMs >= FALLBACK_WAIT_MS;
+  const fallback = candidates.find(
+    (c) => iWaited || now - c.enqueuedAtMs >= FALLBACK_WAIT_MS,
+  );
+  return fallback ?? null;
 }
 
 export function useStrangerSocket(): UseStrangerSocketReturn {
@@ -45,601 +127,641 @@ export function useStrangerSocket(): UseStrangerSocketReturn {
   const [reportConfirmation, setReportConfirmation] = useState<string | null>(null);
   const [endReason, setEndReason] = useState<string | null>(null);
 
-  const wsRef = useRef<WebSocket | null>(null);
-  const wsHandshakeTimerRef = useRef<number | null>(null);
-  const wsKeepaliveTimerRef = useRef<number | null>(null);
-  const transportModeRef = useRef<'ws' | 'http'>('ws');
-  const httpSessionRef = useRef<{ clientId: string; sessionSecret: string } | null>(null);
-  const httpPollAbortRef = useRef<AbortController | null>(null);
-  const httpLoopRunningRef = useRef<boolean>(false);
-
-  const reconnectTimerRef = useRef<number | null>(null);
-  const reconnectAttemptRef = useRef<number>(0);
-  const pendingPayloadRef = useRef<Record<string, unknown> | null>(null);
-  const activeQueueSearchRef = useRef<{ scope: MatchScope; topic: string } | null>(null);
-  const seenMessageIdsRef = useRef<Set<string>>(new Set());
+  const sessionIdRef = useRef<string>(makeSafeId('ses'));
   const mountedRef = useRef<boolean>(true);
+  const chatPhaseRef = useRef<ChatPhase>('idle');
+  const activeRoomRef = useRef<{ roomId: string; role: 'A' | 'B' } | null>(null);
+  const introMessageRef = useRef<ChatMessage | null>(null);
+  const messagesRef = useRef<ChatMessage[]>([]);
+  const presenceDocsRef = useRef<Array<{ id: string; lastSeenMs: number }>>([]);
 
-  const handleServerEvent = useCallback((data: Record<string, unknown>) => {
-    if (!mountedRef.current) return;
-    const type = typeof data.type === 'string' ? data.type : '';
-
-    switch (type) {
-      case 'session:init':
-      case 'stats:update':
-      case 'pong': {
-        if (typeof data.onlineCount === 'number') {
-          setOnlineCount(data.onlineCount);
-        }
-        break;
-      }
-
-      case 'queue:waiting': {
-        setChatPhase('waiting');
-        setActiveMatch(null);
-        setMessages([]);
-        setPartnerTyping(false);
-        setEndReason(null);
-        setReportConfirmation(null);
-        setChatError(null);
-        break;
-      }
-
-      case 'queue:left': {
-        activeQueueSearchRef.current = null;
-        setChatPhase('idle');
-        break;
-      }
-
-      case 'match:found': {
-        const roomId = typeof data.roomId === 'string' ? data.roomId : '';
-        const scope: MatchScope = data.scope === 'open' ? 'open' : 'campus';
-        const topic = typeof data.topic === 'string' ? data.topic : '';
-
-        activeQueueSearchRef.current = null;
-        seenMessageIdsRef.current.clear();
-        setChatError(null);
-        setReportConfirmation(null);
-        setEndReason(null);
-        setPartnerTyping(false);
-        setActiveMatch({ roomId, scope, topic });
-        setChatPhase('connected');
-
-        const intro = topic
-          ? `Connected to a stranger interested in "${topic}". Say hi!`
-          : scope === 'campus'
-            ? 'Connected to a Leading University stranger. Say hi!'
-            : 'Connected to a random stranger. Say hi!';
-        setMessages([makeSystemMessage(intro)]);
-        break;
-      }
-
-      case 'chat:message': {
-        const id = typeof data.id === 'string' ? data.id : '';
-        const sender: 'you' | 'stranger' = data.sender === 'you' ? 'you' : 'stranger';
-        const text = typeof data.text === 'string' ? data.text : '';
-        const timestamp = typeof data.timestamp === 'number' ? data.timestamp : Date.now();
-        const clientMsgId = typeof data.clientMsgId === 'string' ? data.clientMsgId : undefined;
-
-        if (!id || seenMessageIdsRef.current.has(id)) return;
-        seenMessageIdsRef.current.add(id);
-        if (seenMessageIdsRef.current.size > 500) {
-          const firstId = seenMessageIdsRef.current.values().next().value;
-          if (firstId) seenMessageIdsRef.current.delete(firstId);
-        }
-
-        if (sender === 'stranger') {
-          setPartnerTyping(false);
-        }
-
-        setMessages((prev) => {
-          if (clientMsgId) {
-            const existingIdx = prev.findIndex((m) => m.clientMsgId === clientMsgId);
-            if (existingIdx !== -1) {
-              const copy = [...prev];
-              copy[existingIdx] = { id, sender, text, timestamp, clientMsgId };
-              return copy;
-            }
-          }
-          const next = [...prev, { id, sender, text, timestamp, clientMsgId }];
-          return next.length > 250 ? next.slice(next.length - 250) : next;
-        });
-        break;
-      }
-
-      case 'chat:typing': {
-        setPartnerTyping(Boolean(data.isTyping));
-        break;
-      }
-
-      case 'chat:partner_left': {
-        const reason = data.reason === 'disconnected' ? 'disconnected' : 'left';
-        const msg =
-          reason === 'disconnected'
-            ? 'Stranger disconnected. This chat has been cleared.'
-            : 'Stranger has left the chat. This chat has been cleared.';
-        setPartnerTyping(false);
-        setChatPhase('ended');
-        setEndReason(reason);
-        setMessages((prev) => [...prev, makeSystemMessage(msg)]);
-        break;
-      }
-
-      case 'chat:ended': {
-        setPartnerTyping(false);
-        setChatPhase('ended');
-        setEndReason('you_left');
-        setMessages((prev) => [
-          ...prev,
-          makeSystemMessage('You left the chat. No conversation history was saved.'),
-        ]);
-        break;
-      }
-
-      case 'chat:reported': {
-        const reportId = typeof data.reportId === 'string' ? data.reportId : 'submitted';
-        setPartnerTyping(false);
-        setChatPhase('ended');
-        setEndReason('reported');
-        setReportConfirmation(`Report ${reportId} submitted for safety review. Chat ended.`);
-        setMessages((prev) => [
-          ...prev,
-          makeSystemMessage('Report submitted. This session has ended.'),
-        ]);
-        break;
-      }
-
-      case 'chat:error':
-      case 'error': {
-        setChatError(typeof data.message === 'string' ? data.message : 'Something went wrong.');
-        break;
-      }
-
-      default:
-        break;
-    }
-  }, []);
-
-  const createHttpSession = useCallback(async (): Promise<{
-    clientId: string;
-    sessionSecret: string;
-  } | null> => {
-    try {
-      const res = await fetch('/api/rt/session', { method: 'POST', cache: 'no-store' });
-      const contentType = res.headers.get('content-type') || '';
-      if (!res.ok || !contentType.includes('application/json')) {
-        return null;
-      }
-      const data = (await res.json()) as {
-        ok?: boolean;
-        clientId?: string;
-        sessionSecret?: string;
-        onlineCount?: number;
-      };
-      if (!data.ok || !data.clientId || !data.sessionSecret) {
-        return null;
-      }
-      const session = { clientId: data.clientId, sessionSecret: data.sessionSecret };
-      httpSessionRef.current = session;
-      setServerUnavailable(false);
-      setWsStatus('connected');
-      if (typeof data.onlineCount === 'number') {
-        setOnlineCount(data.onlineCount);
-      }
-      return session;
-    } catch {
-      return null;
-    }
-  }, []);
-
-  const sendViaHttp = useCallback(
-    async (payload: Record<string, unknown>, retried = false): Promise<boolean> => {
-      let session = httpSessionRef.current;
-      if (!session) {
-        session = await createHttpSession();
-        if (!session) return false;
-      }
-
-      try {
-        const res = await fetch('/api/rt/action', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            clientId: session.clientId,
-            sessionSecret: session.sessionSecret,
-            payload,
-          }),
-        });
-
-        if (res.status === 401 && !retried) {
-          httpSessionRef.current = null;
-          const renewed = await createHttpSession();
-          if (renewed) {
-            return sendViaHttp(payload, true);
-          }
-          return false;
-        }
-
-        if (!res.ok) return false;
-        const data = (await res.json()) as {
-          events?: Record<string, unknown>[];
-          onlineCount?: number;
-        };
-        if (typeof data.onlineCount === 'number') {
-          setOnlineCount(data.onlineCount);
-        }
-        if (Array.isArray(data.events)) {
-          for (const ev of data.events) {
-            handleServerEvent(ev);
-          }
-        }
-        return true;
-      } catch {
-        return false;
-      }
-    },
-    [createHttpSession, handleServerEvent],
-  );
-
-  const startHttpFallback = useCallback(async () => {
-    if (!mountedRef.current || httpLoopRunningRef.current) return;
-    transportModeRef.current = 'http';
-    httpLoopRunningRef.current = true;
-
-    try {
-      while (mountedRef.current && transportModeRef.current === 'http') {
-        if (!httpSessionRef.current) {
-          const created = await createHttpSession();
-          if (!created) {
-            if (!mountedRef.current) break;
-            setServerUnavailable(true);
-            setWsStatus('disconnected');
-            setOnlineCount(null);
-            await new Promise((r) => setTimeout(r, 4000));
-            continue;
-          }
-
-          if (pendingPayloadRef.current) {
-            const queued = pendingPayloadRef.current;
-            pendingPayloadRef.current = null;
-            await sendViaHttp(queued);
-          } else if (activeQueueSearchRef.current) {
-            await sendViaHttp({
-              type: 'queue:join',
-              scope: activeQueueSearchRef.current.scope,
-              topic: activeQueueSearchRef.current.topic,
-            });
-          }
-        }
-
-        const session = httpSessionRef.current;
-        if (!session) continue;
-
-        const controller = new AbortController();
-        httpPollAbortRef.current = controller;
-        try {
-          const pollUrl = `/api/rt/poll?clientId=${encodeURIComponent(session.clientId)}&sessionSecret=${encodeURIComponent(session.sessionSecret)}`;
-          const pollRes = await fetch(pollUrl, {
-            signal: controller.signal,
-            cache: 'no-store',
-          });
-
-          if (pollRes.status === 401) {
-            httpSessionRef.current = null;
-            setWsStatus('reconnecting');
-            continue;
-          }
-
-          if (!pollRes.ok) {
-            setWsStatus('reconnecting');
-            await new Promise((r) => setTimeout(r, 1500));
-            continue;
-          }
-
-          setServerUnavailable(false);
-          setWsStatus('connected');
-          const pollData = (await pollRes.json()) as {
-            events?: Record<string, unknown>[];
-            onlineCount?: number;
-          };
-          if (typeof pollData.onlineCount === 'number') {
-            setOnlineCount(pollData.onlineCount);
-          }
-          if (Array.isArray(pollData.events)) {
-            for (const ev of pollData.events) {
-              handleServerEvent(ev);
-            }
-          }
-        } catch (err) {
-          if (err instanceof DOMException && err.name === 'AbortError') {
-            break;
-          }
-          setWsStatus('reconnecting');
-          await new Promise((r) => setTimeout(r, 1500));
-        }
-      }
-    } finally {
-      httpLoopRunningRef.current = false;
-    }
-  }, [createHttpSession, handleServerEvent, sendViaHttp]);
-
-  const sendRaw = useCallback(
-    (payload: Record<string, unknown>): boolean => {
-      if (transportModeRef.current === 'http') {
-        if (!httpSessionRef.current) return false;
-        void sendViaHttp(payload);
-        return true;
-      }
-      const ws = wsRef.current;
-      if (!ws || ws.readyState !== WebSocket.OPEN) {
-        return false;
-      }
-      ws.send(JSON.stringify(payload));
-      return true;
-    },
-    [sendViaHttp],
-  );
-
-  const connect = useCallback(() => {
-    if (!mountedRef.current) return;
-    if (transportModeRef.current === 'http') return;
-    if (wsRef.current && (wsRef.current.readyState === WebSocket.OPEN || wsRef.current.readyState === WebSocket.CONNECTING)) {
-      return;
-    }
-
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws`;
-    const ws = new WebSocket(wsUrl);
-    wsRef.current = ws;
-
-    let didOpen = false;
-
-    if (wsHandshakeTimerRef.current !== null) {
-      window.clearTimeout(wsHandshakeTimerRef.current);
-    }
-    wsHandshakeTimerRef.current = window.setTimeout(() => {
-      if (!didOpen && ws.readyState === WebSocket.CONNECTING) {
-        try {
-          ws.close();
-        } catch {
-          // Ignore
-        }
-        void startHttpFallback();
-      }
-    }, 2500);
-
-    ws.onopen = () => {
-      if (wsHandshakeTimerRef.current !== null) {
-        window.clearTimeout(wsHandshakeTimerRef.current);
-        wsHandshakeTimerRef.current = null;
-      }
-      if (!mountedRef.current) {
-        ws.close();
-        return;
-      }
-      didOpen = true;
-      reconnectAttemptRef.current = 0;
-      setServerUnavailable(false);
-      setWsStatus('connected');
-
-      if (wsKeepaliveTimerRef.current !== null) {
-        window.clearInterval(wsKeepaliveTimerRef.current);
-      }
-      wsKeepaliveTimerRef.current = window.setInterval(() => {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'ping' }));
-        }
-      }, 15_000);
-
-      if (pendingPayloadRef.current) {
-        const queued = pendingPayloadRef.current;
-        pendingPayloadRef.current = null;
-        ws.send(JSON.stringify(queued));
-      } else if (activeQueueSearchRef.current) {
-        ws.send(
-          JSON.stringify({
-            type: 'queue:join',
-            scope: activeQueueSearchRef.current.scope,
-            topic: activeQueueSearchRef.current.topic,
-          }),
-        );
-      }
-    };
-
-    ws.onmessage = (event) => {
-      if (!mountedRef.current) return;
-      let data: Record<string, unknown>;
-      try {
-        data = JSON.parse(String(event.data)) as Record<string, unknown>;
-      } catch {
-        return;
-      }
-      handleServerEvent(data);
-    };
-
-    ws.onclose = () => {
-      if (wsHandshakeTimerRef.current !== null) {
-        window.clearTimeout(wsHandshakeTimerRef.current);
-        wsHandshakeTimerRef.current = null;
-      }
-      if (wsKeepaliveTimerRef.current !== null) {
-        window.clearInterval(wsKeepaliveTimerRef.current);
-        wsKeepaliveTimerRef.current = null;
-      }
-      if (!mountedRef.current) return;
-      wsRef.current = null;
-
-      if (!didOpen) {
-        // Switch immediately to HTTP fallback if WS failed to connect
-        void startHttpFallback();
-        return;
-      }
-
-      setWsStatus('reconnecting');
-      const baseDelay = Math.min(10_000, 500 * Math.pow(1.6, reconnectAttemptRef.current));
-      const jitter = Math.floor(Math.random() * 500);
-      reconnectAttemptRef.current += 1;
-      reconnectTimerRef.current = window.setTimeout(() => {
-        connect();
-      }, baseDelay + jitter);
-    };
-  }, [handleServerEvent, startHttpFallback]);
+  const queueUnsubRef = useRef<(() => void) | null>(null);
+  const roomUnsubRef = useRef<(() => void) | null>(null);
+  const messagesUnsubRef = useRef<(() => void) | null>(null);
+  const fallbackTimerRef = useRef<number | null>(null);
+  const searchInfoRef = useRef<{ scope: MatchScope; topic: string; enqueuedAtMs: number } | null>(null);
 
   useEffect(() => {
-    mountedRef.current = true;
+    chatPhaseRef.current = chatPhase;
+  }, [chatPhase]);
 
-    // Fetch initial stats immediately for instant valid onlineCount display
-    const fetchStats = async () => {
-      try {
-        const res = await fetch('/api/stats', { cache: 'no-store' });
-        const contentType = res.headers.get('content-type') || '';
-        if (res.ok && contentType.includes('application/json')) {
-          const data = (await res.json()) as { onlineCount?: number };
-          if (mountedRef.current && typeof data.onlineCount === 'number') {
-            setOnlineCount((prev) => (prev === null ? data.onlineCount! : prev));
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
+
+  const stopQueueListeners = useCallback(() => {
+    if (queueUnsubRef.current) {
+      queueUnsubRef.current();
+      queueUnsubRef.current = null;
+    }
+    if (fallbackTimerRef.current !== null) {
+      window.clearInterval(fallbackTimerRef.current);
+      fallbackTimerRef.current = null;
+    }
+  }, []);
+
+  const stopRoomListeners = useCallback(() => {
+    if (roomUnsubRef.current) {
+      roomUnsubRef.current();
+      roomUnsubRef.current = null;
+    }
+    if (messagesUnsubRef.current) {
+      messagesUnsubRef.current();
+      messagesUnsubRef.current = null;
+    }
+  }, []);
+
+  const purgeRoomDocs = useCallback(async (roomId: string) => {
+    try {
+      const msgSnap = await getDocs(query(collection(db, 'rooms', roomId, 'messages'), limit(250)));
+      if (!msgSnap.empty) {
+        const batch = writeBatch(db);
+        for (const d of msgSnap.docs) {
+          batch.delete(d.ref);
+        }
+        await batch.commit();
+      }
+      await deleteDoc(doc(db, 'rooms', roomId));
+    } catch {
+      // Partner may have already deleted the room
+    }
+  }, []);
+
+  const attachRoom = useCallback(
+    (roomId: string, scope: MatchScope, topic: string, initialRole: 'A' | 'B') => {
+      if (!mountedRef.current) return;
+      stopQueueListeners();
+      stopRoomListeners();
+
+      const sessionId = sessionIdRef.current;
+      activeRoomRef.current = { roomId, role: initialRole };
+
+      const introText = topic
+        ? `Connected to a stranger interested in "${topic}". Say hi!`
+        : scope === 'campus'
+          ? 'Connected to a Leading University stranger. Say hi!'
+          : 'Connected to a random stranger. Say hi!';
+      const introMsg = makeSystemMessage(introText);
+      introMessageRef.current = introMsg;
+
+      setChatError(null);
+      setReportConfirmation(null);
+      setEndReason(null);
+      setPartnerTyping(false);
+      setActiveMatch({ roomId, scope, topic });
+      setMessages([introMsg]);
+      setChatPhase('connected');
+
+      let endedHandled = false;
+
+      roomUnsubRef.current = onSnapshot(
+        doc(db, 'rooms', roomId),
+        (snap) => {
+          if (!mountedRef.current) return;
+          if (!snap.exists()) {
+            if (!endedHandled && chatPhaseRef.current === 'connected') {
+              endedHandled = true;
+              setPartnerTyping(false);
+              setChatPhase('ended');
+              setEndReason('left');
+              setMessages((prev) => [
+                ...prev,
+                makeSystemMessage('Stranger has left the chat. This chat has been cleared.'),
+              ]);
+              stopRoomListeners();
+              activeRoomRef.current = null;
+            }
+            return;
           }
+
+          const data = snap.data() as {
+            participantA?: string;
+            participantB?: string;
+            status?: string;
+            leftBy?: string;
+            typingA?: boolean;
+            typingB?: boolean;
+            scope?: MatchScope;
+            topic?: string;
+          };
+
+          const myRole: 'A' | 'B' = data.participantA === sessionId ? 'A' : 'B';
+          if (activeRoomRef.current) {
+            activeRoomRef.current.role = myRole;
+          }
+          setPartnerTyping(myRole === 'A' ? Boolean(data.typingB) : Boolean(data.typingA));
+
+          if (data.status === 'ended' && !endedHandled) {
+            endedHandled = true;
+            setPartnerTyping(false);
+            setChatPhase('ended');
+            stopRoomListeners();
+            activeRoomRef.current = null;
+
+            if (data.leftBy && data.leftBy !== sessionId) {
+              setEndReason('left');
+              setMessages((prev) => [
+                ...prev,
+                makeSystemMessage('Stranger has left the chat. This chat has been cleared.'),
+              ]);
+              // Both participants have now observed end -> purge room & messages completely
+              void purgeRoomDocs(roomId);
+            }
+          }
+        },
+        (error) => {
+          if (!mountedRef.current) return;
+          handleFirestoreError(error, OperationType.GET, `rooms/${roomId}`);
+        },
+      );
+
+      messagesUnsubRef.current = onSnapshot(
+        query(collection(db, 'rooms', roomId, 'messages'), orderBy('createdAtMs', 'asc'), limit(250)),
+        (snapshot) => {
+          if (!mountedRef.current) return;
+          const liveMessages: ChatMessage[] = snapshot.docs.map((d) => {
+            const m = d.data() as {
+              id?: string;
+              senderId?: string;
+              text?: string;
+              createdAtMs?: number;
+              clientMsgId?: string;
+            };
+            return {
+              id: m.id || d.id,
+              sender: m.senderId === sessionId ? ('you' as const) : ('stranger' as const),
+              text: m.text || '',
+              timestamp: typeof m.createdAtMs === 'number' ? m.createdAtMs : Date.now(),
+              clientMsgId: m.clientMsgId || undefined,
+            };
+          });
+
+          setMessages((prev) => {
+            const systemMessages = prev.filter((msg) => msg.sender === 'system');
+            const intro = introMessageRef.current ? [introMessageRef.current] : [];
+            const trailingSystem = systemMessages.filter((msg) => msg.id !== introMessageRef.current?.id);
+            return [...intro, ...liveMessages, ...trailingSystem];
+          });
+        },
+        (error) => {
+          if (!mountedRef.current) return;
+          handleFirestoreError(error, OperationType.LIST, `rooms/${roomId}/messages`);
+        },
+      );
+    },
+    [purgeRoomDocs, stopQueueListeners, stopRoomListeners],
+  );
+
+  // Presence & connection lifecycle
+  useEffect(() => {
+    mountedRef.current = true;
+    const sessionId = sessionIdRef.current;
+    const presenceRef = doc(db, 'presence', sessionId);
+
+    const recomputeOnlineCount = () => {
+      const cutoff = Date.now() - PRESENCE_STALE_MS;
+      const active = presenceDocsRef.current.filter((d) => d.lastSeenMs >= cutoff).length;
+      setOnlineCount(Math.max(1, active));
+    };
+
+    const writePresence = async () => {
+      try {
+        await setDoc(presenceRef, {
+          sessionId,
+          active: true,
+          lastSeenMs: Date.now(),
+          updatedAt: serverTimestamp(),
+        });
+        if (mountedRef.current) {
+          setServerUnavailable(false);
+          setWsStatus('connected');
         }
-      } catch {
-        // Handled by WS/HTTP transport state
+      } catch (error) {
+        if (mountedRef.current) {
+          setWsStatus('reconnecting');
+        }
+        handleFirestoreError(error, OperationType.WRITE, `presence/${sessionId}`);
       }
     };
-    void fetchStats();
 
-    connect();
-
-    const handlePageHide = () => {
-      if (httpSessionRef.current && navigator.sendBeacon) {
-        const payload = JSON.stringify(httpSessionRef.current);
-        navigator.sendBeacon('/api/rt/disconnect', new Blob([payload], { type: 'text/plain' }));
+    void testConnection().then((ok) => {
+      if (!ok && mountedRef.current) {
+        setServerUnavailable(true);
+        setWsStatus('disconnected');
       }
-      if (wsRef.current) {
-        try {
-          wsRef.current.close();
-        } catch {
-          // Ignore
-        }
+    });
+
+    void writePresence();
+
+    const heartbeatTimer = window.setInterval(() => {
+      void writePresence();
+    }, PRESENCE_HEARTBEAT_MS);
+
+    const staleRecomputeTimer = window.setInterval(() => {
+      if (presenceDocsRef.current.length > 0) {
+        recomputeOnlineCount();
+      }
+    }, 10_000);
+
+    const presenceQuery = query(
+      collection(db, 'presence'),
+      where('active', '==', true),
+      limit(100),
+    );
+
+    const unsubPresence = onSnapshot(
+      presenceQuery,
+      (snapshot) => {
+        if (!mountedRef.current) return;
+        presenceDocsRef.current = snapshot.docs.map((d) => ({
+          id: d.id,
+          lastSeenMs: Number((d.data() as { lastSeenMs?: number }).lastSeenMs || 0),
+        }));
+        setServerUnavailable(false);
+        setWsStatus('connected');
+        recomputeOnlineCount();
+      },
+      (error) => {
+        if (!mountedRef.current) return;
+        handleFirestoreError(error, OperationType.LIST, 'presence');
+      },
+    );
+
+    const cleanupOnExit = () => {
+      void deleteDoc(presenceRef).catch(() => {});
+      void deleteDoc(doc(db, 'queue', sessionId)).catch(() => {});
+      if (activeRoomRef.current) {
+        const { roomId } = activeRoomRef.current;
+        void updateDoc(doc(db, 'rooms', roomId), {
+          status: 'ended',
+          leftBy: sessionId,
+          typingA: false,
+          typingB: false,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
       }
     };
-    window.addEventListener('pagehide', handlePageHide);
+
+    window.addEventListener('pagehide', cleanupOnExit);
 
     return () => {
       mountedRef.current = false;
-      window.removeEventListener('pagehide', handlePageHide);
-      if (reconnectTimerRef.current !== null) {
-        window.clearTimeout(reconnectTimerRef.current);
-      }
-      if (wsHandshakeTimerRef.current !== null) {
-        window.clearTimeout(wsHandshakeTimerRef.current);
-      }
-      if (wsKeepaliveTimerRef.current !== null) {
-        window.clearInterval(wsKeepaliveTimerRef.current);
-      }
-      if (httpPollAbortRef.current) {
-        httpPollAbortRef.current.abort();
-      }
-      if (httpSessionRef.current) {
-        const { clientId, sessionSecret } = httpSessionRef.current;
-        httpSessionRef.current = null;
-        void fetch('/api/rt/disconnect', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ clientId, sessionSecret }),
-          keepalive: true,
-        }).catch(() => {});
-      }
-      if (wsRef.current) {
-        wsRef.current.close();
-        wsRef.current = null;
-      }
+      window.removeEventListener('pagehide', cleanupOnExit);
+      window.clearInterval(heartbeatTimer);
+      window.clearInterval(staleRecomputeTimer);
+      unsubPresence();
+      stopQueueListeners();
+      stopRoomListeners();
+      cleanupOnExit();
     };
-  }, [connect]);
+  }, [stopQueueListeners, stopRoomListeners]);
 
-  const sendOrQueue = useCallback(
-    (payload: Record<string, unknown>) => {
-      if (!sendRaw(payload)) {
-        pendingPayloadRef.current = payload;
-        if (transportModeRef.current === 'ws' && !wsRef.current) {
-          connect();
+  const tryClaimCandidate = useCallback(
+    async (
+      candidate: QueueCandidate,
+      myScope: MatchScope,
+      myTopic: string,
+      alsoUpdateMyTicket: boolean,
+    ): Promise<{ roomId: string; scope: MatchScope; topic: string } | null> => {
+      const sessionId = sessionIdRef.current;
+      const roomId = makeSafeId('room');
+      const effectiveScope: MatchScope = candidate.scope === myScope ? myScope : 'open';
+      const effectiveTopic = myTopic && myTopic === candidate.topic ? myTopic : '';
+
+      try {
+        const matched = await runTransaction(db, async (tx) => {
+          const partnerRef = doc(db, 'queue', candidate.sessionId);
+          const partnerSnap = await tx.get(partnerRef);
+          if (!partnerSnap.exists() || partnerSnap.data().status !== 'waiting') {
+            return false;
+          }
+
+          if (alsoUpdateMyTicket) {
+            const myRef = doc(db, 'queue', sessionId);
+            const mySnap = await tx.get(myRef);
+            if (!mySnap.exists() || mySnap.data().status !== 'waiting') {
+              return false;
+            }
+            tx.update(myRef, {
+              status: 'matched',
+              roomId,
+              updatedAt: serverTimestamp(),
+            });
+          }
+
+          tx.set(doc(db, 'rooms', roomId), {
+            roomId,
+            participantA: candidate.sessionId,
+            participantB: sessionId,
+            scope: effectiveScope,
+            topic: effectiveTopic,
+            status: 'active',
+            leftBy: '',
+            typingA: false,
+            typingB: false,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+
+          tx.update(partnerRef, {
+            status: 'matched',
+            roomId,
+            updatedAt: serverTimestamp(),
+          });
+
+          return true;
+        });
+
+        if (matched) {
+          return { roomId, scope: effectiveScope, topic: effectiveTopic };
         }
+        return null;
+      } catch {
+        return null;
       }
     },
-    [connect, sendRaw],
+    [],
   );
 
+  const fetchWaitingCandidates = useCallback(async (): Promise<QueueCandidate[]> => {
+    const sessionId = sessionIdRef.current;
+    const now = Date.now();
+    try {
+      const snap = await getDocs(
+        query(collection(db, 'queue'), where('status', '==', 'waiting'), limit(25)),
+      );
+      const list: QueueCandidate[] = [];
+      for (const d of snap.docs) {
+        if (d.id === sessionId) continue;
+        const data = d.data() as {
+          sessionId?: string;
+          scope?: MatchScope;
+          topic?: string;
+          enqueuedAtMs?: number;
+        };
+        const enqueuedAtMs = Number(data.enqueuedAtMs || 0);
+        if (now - enqueuedAtMs > QUEUE_STALE_MS) continue;
+        list.push({
+          sessionId: data.sessionId || d.id,
+          scope: data.scope === 'campus' ? 'campus' : 'open',
+          topic: data.topic || '',
+          enqueuedAtMs,
+        });
+      }
+      return list;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, 'queue');
+    }
+  }, []);
+
   const joinQueue = useCallback(
-    (scope: MatchScope, topic: string) => {
-      activeQueueSearchRef.current = { scope, topic };
+    (scope: MatchScope, rawTopic: string) => {
+      const sessionId = sessionIdRef.current;
+      const topic = normalizeTopic(rawTopic);
+      const enqueuedAtMs = Date.now();
+
+      stopQueueListeners();
+      stopRoomListeners();
+      activeRoomRef.current = null;
+      searchInfoRef.current = { scope, topic, enqueuedAtMs };
+
       setChatPhase('waiting');
       setActiveMatch(null);
       setMessages([]);
+      setPartnerTyping(false);
       setEndReason(null);
       setReportConfirmation(null);
       setChatError(null);
-      sendOrQueue({ type: 'queue:join', scope, topic });
+
+      void (async () => {
+        try {
+          await deleteDoc(doc(db, 'queue', sessionId)).catch(() => {});
+
+          // Immediate search for waiting partners
+          const candidates = await fetchWaitingCandidates();
+          const now = Date.now();
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const best = pickBestCandidate(candidates, scope, topic, enqueuedAtMs, now);
+            if (!best) break;
+            const claimed = await tryClaimCandidate(best, scope, topic, false);
+            if (claimed) {
+              if (!mountedRef.current || chatPhaseRef.current !== 'waiting') return;
+              attachRoom(claimed.roomId, claimed.scope, claimed.topic, 'B');
+              return;
+            }
+            const idx = candidates.findIndex((c) => c.sessionId === best.sessionId);
+            if (idx !== -1) candidates.splice(idx, 1);
+          }
+
+          if (!mountedRef.current || chatPhaseRef.current !== 'waiting') return;
+
+          // Enqueue self cleanly and listen for an incoming match
+          const myQueueRef = doc(db, 'queue', sessionId);
+          await setDoc(myQueueRef, {
+            sessionId,
+            scope,
+            topic,
+            status: 'waiting',
+            roomId: '',
+            enqueuedAtMs,
+            updatedAt: serverTimestamp(),
+          });
+
+          if (!mountedRef.current || chatPhaseRef.current !== 'waiting') {
+            await deleteDoc(myQueueRef).catch(() => {});
+            return;
+          }
+
+          queueUnsubRef.current = onSnapshot(
+            myQueueRef,
+            (snap) => {
+              if (!mountedRef.current || !snap.exists()) return;
+              const data = snap.data() as {
+                status?: string;
+                roomId?: string;
+                scope?: MatchScope;
+                topic?: string;
+              };
+              if (data.status === 'matched' && data.roomId) {
+                stopQueueListeners();
+                void deleteDoc(myQueueRef).catch(() => {});
+                attachRoom(data.roomId, data.scope === 'campus' ? 'campus' : 'open', data.topic || '', 'A');
+              }
+            },
+            (error) => {
+              if (!mountedRef.current) return;
+              handleFirestoreError(error, OperationType.GET, `queue/${sessionId}`);
+            },
+          );
+
+          // Progressive fallback check every 2 seconds while waiting
+          fallbackTimerRef.current = window.setInterval(() => {
+            void (async () => {
+              if (!mountedRef.current || chatPhaseRef.current !== 'waiting') return;
+              const waiting = await fetchWaitingCandidates();
+              const checkNow = Date.now();
+              const candidate = pickBestCandidate(waiting, scope, topic, enqueuedAtMs, checkNow);
+              if (!candidate) return;
+
+              // Deterministic tie-breaker prevents simultaneous collision
+              const canInitiate =
+                sessionId < candidate.sessionId || checkNow - candidate.enqueuedAtMs >= 5000;
+              if (!canInitiate) return;
+
+              const claimed = await tryClaimCandidate(candidate, scope, topic, true);
+              if (claimed && mountedRef.current && chatPhaseRef.current === 'waiting') {
+                stopQueueListeners();
+                void deleteDoc(myQueueRef).catch(() => {});
+                attachRoom(claimed.roomId, claimed.scope, claimed.topic, 'B');
+              }
+            })();
+          }, 2_000);
+        } catch (error) {
+          if (!mountedRef.current) return;
+          setChatError('Unable to join the matching queue. Retrying...');
+          handleFirestoreError(error, OperationType.WRITE, `queue/${sessionId}`);
+        }
+      })();
     },
-    [sendOrQueue],
+    [attachRoom, fetchWaitingCandidates, stopQueueListeners, stopRoomListeners, tryClaimCandidate],
   );
 
   const leaveQueue = useCallback(() => {
-    activeQueueSearchRef.current = null;
-    pendingPayloadRef.current = null;
-    sendRaw({ type: 'queue:leave' });
+    const sessionId = sessionIdRef.current;
+    searchInfoRef.current = null;
+    stopQueueListeners();
     setChatPhase('idle');
-  }, [sendRaw]);
+    void deleteDoc(doc(db, 'queue', sessionId)).catch(() => {});
+  }, [stopQueueListeners]);
 
   const sendMessage = useCallback(
     (rawText: string): boolean => {
-      const text = rawText.trim();
-      if (!text || chatPhase !== 'connected') return false;
-      const clientMsgId = `tmp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      const sent = sendRaw({ type: 'chat:message', text, clientMsgId });
-      if (!sent) {
-        setChatError('Connection lost. Trying to reconnect...');
-        return false;
-      }
-      setMessages((prev) => {
-        const next = [
-          ...prev,
-          {
-            id: clientMsgId,
-            clientMsgId,
-            sender: 'you' as const,
-            text,
-            timestamp: Date.now(),
-          },
-        ];
-        return next.length > 250 ? next.slice(next.length - 250) : next;
+      const text = rawText.trim().slice(0, 1000);
+      const room = activeRoomRef.current;
+      if (!text || chatPhaseRef.current !== 'connected' || !room) return false;
+
+      const sessionId = sessionIdRef.current;
+      const msgId = makeSafeId('msg');
+      const clientMsgId = makeSafeId('tmp');
+
+      void setDoc(doc(db, 'rooms', room.roomId, 'messages', msgId), {
+        id: msgId,
+        senderId: sessionId,
+        text,
+        clientMsgId,
+        createdAtMs: Date.now(),
+        createdAt: serverTimestamp(),
+      }).catch((error) => {
+        if (mountedRef.current) {
+          setChatError('Message could not be sent.');
+        }
+        handleFirestoreError(
+          error,
+          OperationType.CREATE,
+          `rooms/${room.roomId}/messages/${msgId}`,
+        );
       });
+
       return true;
     },
-    [chatPhase, sendRaw],
+    [],
   );
 
-  const sendTyping = useCallback(
-    (isTyping: boolean) => {
-      if (chatPhase !== 'connected') return;
-      sendRaw({ type: 'chat:typing', isTyping });
-    },
-    [chatPhase, sendRaw],
-  );
+  const sendTyping = useCallback((isTyping: boolean) => {
+    const room = activeRoomRef.current;
+    if (chatPhaseRef.current !== 'connected' || !room) return;
+    const field = room.role === 'A' ? 'typingA' : 'typingB';
+    void updateDoc(doc(db, 'rooms', room.roomId), {
+      [field]: isTyping,
+      updatedAt: serverTimestamp(),
+    }).catch(() => {});
+  }, []);
 
   const leaveChat = useCallback(() => {
-    activeQueueSearchRef.current = null;
-    sendRaw({ type: 'chat:leave' });
+    const room = activeRoomRef.current;
+    const sessionId = sessionIdRef.current;
+    stopRoomListeners();
+    activeRoomRef.current = null;
     setPartnerTyping(false);
-  }, [sendRaw]);
+    setChatPhase('ended');
+    setEndReason('you_left');
+    setMessages((prev) => [
+      ...prev,
+      makeSystemMessage('You left the chat. No conversation history was saved.'),
+    ]);
+
+    if (room) {
+      void updateDoc(doc(db, 'rooms', room.roomId), {
+        status: 'ended',
+        leftBy: sessionId,
+        typingA: false,
+        typingB: false,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }
+  }, [stopRoomListeners]);
 
   const reportChat = useCallback(
     (reason: string, details: string) => {
-      activeQueueSearchRef.current = null;
-      sendRaw({ type: 'chat:report', reason, details });
+      const room = activeRoomRef.current;
+      const sessionId = sessionIdRef.current;
+      if (!room) return;
+
+      const reportId = makeSafeId('rep');
+      const transcript = messagesRef.current
+        .filter((m) => m.sender === 'you' || m.sender === 'stranger')
+        .slice(-250)
+        .map((m) => ({
+          senderRole: m.sender === 'you' ? 'reporter' : 'partner',
+          text: m.text.slice(0, 1000),
+          timestamp: m.timestamp,
+        }));
+
+      void (async () => {
+        try {
+          await setDoc(doc(db, 'reports', reportId), {
+            reportId,
+            roomId: room.roomId,
+            reporterId: sessionId,
+            reason: reason.trim().slice(0, 80) || 'Safety concern',
+            details: details.trim().slice(0, 400),
+            transcript,
+            createdAt: serverTimestamp(),
+          });
+
+          stopRoomListeners();
+          activeRoomRef.current = null;
+          setPartnerTyping(false);
+          setChatPhase('ended');
+          setEndReason('reported');
+          setReportConfirmation(`Report ${reportId} submitted for safety review. Chat ended.`);
+          setMessages((prev) => [
+            ...prev,
+            makeSystemMessage('Report submitted. This session has ended.'),
+          ]);
+
+          await updateDoc(doc(db, 'rooms', room.roomId), {
+            status: 'ended',
+            leftBy: sessionId,
+            typingA: false,
+            typingB: false,
+            updatedAt: serverTimestamp(),
+          }).catch(() => {});
+        } catch (error) {
+          handleFirestoreError(error, OperationType.CREATE, `reports/${reportId}`);
+        }
+      })();
     },
-    [sendRaw],
+    [stopRoomListeners],
   );
 
   const resetToIdle = useCallback(() => {
-    activeQueueSearchRef.current = null;
-    pendingPayloadRef.current = null;
+    const sessionId = sessionIdRef.current;
+    stopQueueListeners();
+    stopRoomListeners();
+    activeRoomRef.current = null;
+    searchInfoRef.current = null;
+    void deleteDoc(doc(db, 'queue', sessionId)).catch(() => {});
     setChatPhase('idle');
     setActiveMatch(null);
     setMessages([]);
@@ -647,7 +769,7 @@ export function useStrangerSocket(): UseStrangerSocketReturn {
     setEndReason(null);
     setReportConfirmation(null);
     setChatError(null);
-  }, []);
+  }, [stopQueueListeners, stopRoomListeners]);
 
   const clearChatError = useCallback(() => setChatError(null), []);
 
