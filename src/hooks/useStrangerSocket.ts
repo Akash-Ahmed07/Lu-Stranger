@@ -5,27 +5,22 @@ export type WsStatus = 'connecting' | 'connected' | 'reconnecting' | 'disconnect
 
 interface UseStrangerSocketReturn {
   wsStatus: WsStatus;
-  onlineCount: number;
+  serverUnavailable: boolean;
+  onlineCount: number | null;
   chatPhase: ChatPhase;
   activeMatch: ActiveMatchInfo | null;
   messages: ChatMessage[];
   partnerTyping: boolean;
-  privateCode: string | null;
-  privateError: string | null;
   chatError: string | null;
   reportConfirmation: string | null;
   endReason: string | null;
   joinQueue: (scope: MatchScope, topic: string) => void;
   leaveQueue: () => void;
-  createPrivateRoom: () => void;
-  cancelPrivateRoom: () => void;
-  joinPrivateRoom: (code: string) => void;
   sendMessage: (text: string) => boolean;
   sendTyping: (isTyping: boolean) => void;
   leaveChat: () => void;
   reportChat: (reason: string, details: string) => void;
   resetToIdle: () => void;
-  clearPrivateError: () => void;
   clearChatError: () => void;
 }
 
@@ -40,22 +35,23 @@ function makeSystemMessage(text: string): ChatMessage {
 
 export function useStrangerSocket(): UseStrangerSocketReturn {
   const [wsStatus, setWsStatus] = useState<WsStatus>('connecting');
-  const [onlineCount, setOnlineCount] = useState<number>(1);
+  const [serverUnavailable, setServerUnavailable] = useState<boolean>(false);
+  const [onlineCount, setOnlineCount] = useState<number | null>(null);
   const [chatPhase, setChatPhase] = useState<ChatPhase>('idle');
   const [activeMatch, setActiveMatch] = useState<ActiveMatchInfo | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [partnerTyping, setPartnerTyping] = useState<boolean>(false);
-  const [privateCode, setPrivateCode] = useState<string | null>(null);
-  const [privateError, setPrivateError] = useState<string | null>(null);
   const [chatError, setChatError] = useState<string | null>(null);
   const [reportConfirmation, setReportConfirmation] = useState<string | null>(null);
   const [endReason, setEndReason] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const wsHandshakeTimerRef = useRef<number | null>(null);
+  const wsKeepaliveTimerRef = useRef<number | null>(null);
   const transportModeRef = useRef<'ws' | 'http'>('ws');
   const httpSessionRef = useRef<{ clientId: string; sessionSecret: string } | null>(null);
   const httpPollAbortRef = useRef<AbortController | null>(null);
-  const wsFailuresBeforeOpenRef = useRef<number>(0);
+  const httpLoopRunningRef = useRef<boolean>(false);
 
   const reconnectTimerRef = useRef<number | null>(null);
   const reconnectAttemptRef = useRef<number>(0);
@@ -69,14 +65,9 @@ export function useStrangerSocket(): UseStrangerSocketReturn {
     const type = typeof data.type === 'string' ? data.type : '';
 
     switch (type) {
-      case 'session:init': {
-        if (typeof data.onlineCount === 'number') {
-          setOnlineCount(data.onlineCount);
-        }
-        break;
-      }
-
-      case 'stats:update': {
+      case 'session:init':
+      case 'stats:update':
+      case 'pong': {
         if (typeof data.onlineCount === 'number') {
           setOnlineCount(data.onlineCount);
         }
@@ -100,47 +91,25 @@ export function useStrangerSocket(): UseStrangerSocketReturn {
         break;
       }
 
-      case 'private:created': {
-        setPrivateError(null);
-        setPrivateCode(typeof data.code === 'string' ? data.code : null);
-        break;
-      }
-
-      case 'private:cancelled': {
-        setPrivateCode(null);
-        break;
-      }
-
-      case 'private:error': {
-        setPrivateError(typeof data.message === 'string' ? data.message : 'Unable to join private room.');
-        break;
-      }
-
       case 'match:found': {
         const roomId = typeof data.roomId === 'string' ? data.roomId : '';
-        const mode = data.mode === 'private' ? 'private' : 'random';
         const scope: MatchScope = data.scope === 'open' ? 'open' : 'campus';
         const topic = typeof data.topic === 'string' ? data.topic : '';
 
         activeQueueSearchRef.current = null;
         seenMessageIdsRef.current.clear();
-        setPrivateCode(null);
-        setPrivateError(null);
         setChatError(null);
         setReportConfirmation(null);
         setEndReason(null);
         setPartnerTyping(false);
-        setActiveMatch({ roomId, mode, scope, topic });
+        setActiveMatch({ roomId, scope, topic });
         setChatPhase('connected');
 
-        const intro =
-          mode === 'private'
-            ? 'Connected via private room code. Your chat has zero history.'
-            : topic
-              ? `Connected to a stranger interested in "${topic}". Say hi!`
-              : scope === 'campus'
-                ? 'Connected to a Leading University stranger. Say hi!'
-                : 'Connected to a random stranger. Say hi!';
+        const intro = topic
+          ? `Connected to a stranger interested in "${topic}". Say hi!`
+          : scope === 'campus'
+            ? 'Connected to a Leading University stranger. Say hi!'
+            : 'Connected to a random stranger. Say hi!';
         setMessages([makeSystemMessage(intro)]);
         break;
       }
@@ -231,10 +200,46 @@ export function useStrangerSocket(): UseStrangerSocketReturn {
     }
   }, []);
 
+  const createHttpSession = useCallback(async (): Promise<{
+    clientId: string;
+    sessionSecret: string;
+  } | null> => {
+    try {
+      const res = await fetch('/api/rt/session', { method: 'POST', cache: 'no-store' });
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || !contentType.includes('application/json')) {
+        return null;
+      }
+      const data = (await res.json()) as {
+        ok?: boolean;
+        clientId?: string;
+        sessionSecret?: string;
+        onlineCount?: number;
+      };
+      if (!data.ok || !data.clientId || !data.sessionSecret) {
+        return null;
+      }
+      const session = { clientId: data.clientId, sessionSecret: data.sessionSecret };
+      httpSessionRef.current = session;
+      setServerUnavailable(false);
+      setWsStatus('connected');
+      if (typeof data.onlineCount === 'number') {
+        setOnlineCount(data.onlineCount);
+      }
+      return session;
+    } catch {
+      return null;
+    }
+  }, []);
+
   const sendViaHttp = useCallback(
-    async (payload: Record<string, unknown>): Promise<boolean> => {
-      const session = httpSessionRef.current;
-      if (!session) return false;
+    async (payload: Record<string, unknown>, retried = false): Promise<boolean> => {
+      let session = httpSessionRef.current;
+      if (!session) {
+        session = await createHttpSession();
+        if (!session) return false;
+      }
+
       try {
         const res = await fetch('/api/rt/action', {
           method: 'POST',
@@ -245,6 +250,16 @@ export function useStrangerSocket(): UseStrangerSocketReturn {
             payload,
           }),
         });
+
+        if (res.status === 401 && !retried) {
+          httpSessionRef.current = null;
+          const renewed = await createHttpSession();
+          if (renewed) {
+            return sendViaHttp(payload, true);
+          }
+          return false;
+        }
+
         if (!res.ok) return false;
         const data = (await res.json()) as {
           events?: Record<string, unknown>[];
@@ -263,89 +278,90 @@ export function useStrangerSocket(): UseStrangerSocketReturn {
         return false;
       }
     },
-    [handleServerEvent],
+    [createHttpSession, handleServerEvent],
   );
 
   const startHttpFallback = useCallback(async () => {
-    if (!mountedRef.current) return;
+    if (!mountedRef.current || httpLoopRunningRef.current) return;
     transportModeRef.current = 'http';
+    httpLoopRunningRef.current = true;
 
     try {
-      const res = await fetch('/api/rt/session', { method: 'POST' });
-      if (!res.ok) {
-        setWsStatus('reconnecting');
-        return;
-      }
-      const data = (await res.json()) as {
-        ok?: boolean;
-        clientId?: string;
-        sessionSecret?: string;
-        onlineCount?: number;
-      };
-      if (!data.ok || !data.clientId || !data.sessionSecret) {
-        setWsStatus('reconnecting');
-        return;
-      }
+      while (mountedRef.current && transportModeRef.current === 'http') {
+        if (!httpSessionRef.current) {
+          const created = await createHttpSession();
+          if (!created) {
+            if (!mountedRef.current) break;
+            setServerUnavailable(true);
+            setWsStatus('disconnected');
+            setOnlineCount(null);
+            await new Promise((r) => setTimeout(r, 4000));
+            continue;
+          }
 
-      httpSessionRef.current = {
-        clientId: data.clientId,
-        sessionSecret: data.sessionSecret,
-      };
-      if (typeof data.onlineCount === 'number') {
-        setOnlineCount(data.onlineCount);
-      }
-      setWsStatus('connected');
+          if (pendingPayloadRef.current) {
+            const queued = pendingPayloadRef.current;
+            pendingPayloadRef.current = null;
+            await sendViaHttp(queued);
+          } else if (activeQueueSearchRef.current) {
+            await sendViaHttp({
+              type: 'queue:join',
+              scope: activeQueueSearchRef.current.scope,
+              topic: activeQueueSearchRef.current.topic,
+            });
+          }
+        }
 
-      if (pendingPayloadRef.current) {
-        const queued = pendingPayloadRef.current;
-        pendingPayloadRef.current = null;
-        await sendViaHttp(queued);
-      } else if (activeQueueSearchRef.current) {
-        await sendViaHttp({
-          type: 'queue:join',
-          scope: activeQueueSearchRef.current.scope,
-          topic: activeQueueSearchRef.current.topic,
-        });
-      }
+        const session = httpSessionRef.current;
+        if (!session) continue;
 
-      // Long-poll loop while mounted in HTTP mode
-      while (mountedRef.current && transportModeRef.current === 'http' && httpSessionRef.current) {
         const controller = new AbortController();
         httpPollAbortRef.current = controller;
         try {
-          const pollUrl = `/api/rt/poll?clientId=${encodeURIComponent(httpSessionRef.current.clientId)}&sessionSecret=${encodeURIComponent(httpSessionRef.current.sessionSecret)}`;
-          const pollRes = await fetch(pollUrl, { signal: controller.signal });
+          const pollUrl = `/api/rt/poll?clientId=${encodeURIComponent(session.clientId)}&sessionSecret=${encodeURIComponent(session.sessionSecret)}`;
+          const pollRes = await fetch(pollUrl, {
+            signal: controller.signal,
+            cache: 'no-store',
+          });
+
           if (pollRes.status === 401) {
             httpSessionRef.current = null;
-            break;
+            setWsStatus('reconnecting');
+            continue;
           }
-          if (pollRes.ok) {
-            const pollData = (await pollRes.json()) as {
-              events?: Record<string, unknown>[];
-              onlineCount?: number;
-            };
-            if (typeof pollData.onlineCount === 'number') {
-              setOnlineCount(pollData.onlineCount);
-            }
-            if (Array.isArray(pollData.events)) {
-              for (const ev of pollData.events) {
-                handleServerEvent(ev);
-              }
+
+          if (!pollRes.ok) {
+            setWsStatus('reconnecting');
+            await new Promise((r) => setTimeout(r, 1500));
+            continue;
+          }
+
+          setServerUnavailable(false);
+          setWsStatus('connected');
+          const pollData = (await pollRes.json()) as {
+            events?: Record<string, unknown>[];
+            onlineCount?: number;
+          };
+          if (typeof pollData.onlineCount === 'number') {
+            setOnlineCount(pollData.onlineCount);
+          }
+          if (Array.isArray(pollData.events)) {
+            for (const ev of pollData.events) {
+              handleServerEvent(ev);
             }
           }
         } catch (err) {
           if (err instanceof DOMException && err.name === 'AbortError') {
             break;
           }
-          await new Promise((r) => setTimeout(r, 1200));
+          setWsStatus('reconnecting');
+          await new Promise((r) => setTimeout(r, 1500));
         }
       }
-    } catch {
-      if (mountedRef.current) {
-        setWsStatus('reconnecting');
-      }
+    } finally {
+      httpLoopRunningRef.current = false;
     }
-  }, [handleServerEvent, sendViaHttp]);
+  }, [createHttpSession, handleServerEvent, sendViaHttp]);
 
   const sendRaw = useCallback(
     (payload: Record<string, unknown>): boolean => {
@@ -378,22 +394,48 @@ export function useStrangerSocket(): UseStrangerSocketReturn {
 
     let didOpen = false;
 
+    if (wsHandshakeTimerRef.current !== null) {
+      window.clearTimeout(wsHandshakeTimerRef.current);
+    }
+    wsHandshakeTimerRef.current = window.setTimeout(() => {
+      if (!didOpen && ws.readyState === WebSocket.CONNECTING) {
+        try {
+          ws.close();
+        } catch {
+          // Ignore
+        }
+        void startHttpFallback();
+      }
+    }, 2500);
+
     ws.onopen = () => {
+      if (wsHandshakeTimerRef.current !== null) {
+        window.clearTimeout(wsHandshakeTimerRef.current);
+        wsHandshakeTimerRef.current = null;
+      }
       if (!mountedRef.current) {
         ws.close();
         return;
       }
       didOpen = true;
-      wsFailuresBeforeOpenRef.current = 0;
       reconnectAttemptRef.current = 0;
+      setServerUnavailable(false);
       setWsStatus('connected');
+
+      if (wsKeepaliveTimerRef.current !== null) {
+        window.clearInterval(wsKeepaliveTimerRef.current);
+      }
+      wsKeepaliveTimerRef.current = window.setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'ping' }));
+        }
+      }, 15_000);
 
       if (pendingPayloadRef.current) {
         const queued = pendingPayloadRef.current;
         pendingPayloadRef.current = null;
         ws.send(JSON.stringify(queued));
       } else if (activeQueueSearchRef.current) {
-        // Re-enqueue automatically if socket dropped while searching
         ws.send(
           JSON.stringify({
             type: 'queue:join',
@@ -416,20 +458,26 @@ export function useStrangerSocket(): UseStrangerSocketReturn {
     };
 
     ws.onclose = () => {
+      if (wsHandshakeTimerRef.current !== null) {
+        window.clearTimeout(wsHandshakeTimerRef.current);
+        wsHandshakeTimerRef.current = null;
+      }
+      if (wsKeepaliveTimerRef.current !== null) {
+        window.clearInterval(wsKeepaliveTimerRef.current);
+        wsKeepaliveTimerRef.current = null;
+      }
       if (!mountedRef.current) return;
       wsRef.current = null;
 
       if (!didOpen) {
-        wsFailuresBeforeOpenRef.current += 1;
-        if (wsFailuresBeforeOpenRef.current >= 2) {
-          void startHttpFallback();
-          return;
-        }
+        // Switch immediately to HTTP fallback if WS failed to connect
+        void startHttpFallback();
+        return;
       }
 
       setWsStatus('reconnecting');
-      const baseDelay = Math.min(15_000, 600 * Math.pow(1.7, reconnectAttemptRef.current));
-      const jitter = Math.floor(Math.random() * 900);
+      const baseDelay = Math.min(10_000, 500 * Math.pow(1.6, reconnectAttemptRef.current));
+      const jitter = Math.floor(Math.random() * 500);
       reconnectAttemptRef.current += 1;
       reconnectTimerRef.current = window.setTimeout(() => {
         connect();
@@ -439,11 +487,52 @@ export function useStrangerSocket(): UseStrangerSocketReturn {
 
   useEffect(() => {
     mountedRef.current = true;
+
+    // Fetch initial stats immediately for instant valid onlineCount display
+    const fetchStats = async () => {
+      try {
+        const res = await fetch('/api/stats', { cache: 'no-store' });
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) {
+          const data = (await res.json()) as { onlineCount?: number };
+          if (mountedRef.current && typeof data.onlineCount === 'number') {
+            setOnlineCount((prev) => (prev === null ? data.onlineCount! : prev));
+          }
+        }
+      } catch {
+        // Handled by WS/HTTP transport state
+      }
+    };
+    void fetchStats();
+
     connect();
+
+    const handlePageHide = () => {
+      if (httpSessionRef.current && navigator.sendBeacon) {
+        const payload = JSON.stringify(httpSessionRef.current);
+        navigator.sendBeacon('/api/rt/disconnect', new Blob([payload], { type: 'text/plain' }));
+      }
+      if (wsRef.current) {
+        try {
+          wsRef.current.close();
+        } catch {
+          // Ignore
+        }
+      }
+    };
+    window.addEventListener('pagehide', handlePageHide);
+
     return () => {
       mountedRef.current = false;
+      window.removeEventListener('pagehide', handlePageHide);
       if (reconnectTimerRef.current !== null) {
         window.clearTimeout(reconnectTimerRef.current);
+      }
+      if (wsHandshakeTimerRef.current !== null) {
+        window.clearTimeout(wsHandshakeTimerRef.current);
+      }
+      if (wsKeepaliveTimerRef.current !== null) {
+        window.clearInterval(wsKeepaliveTimerRef.current);
       }
       if (httpPollAbortRef.current) {
         httpPollAbortRef.current.abort();
@@ -497,27 +586,6 @@ export function useStrangerSocket(): UseStrangerSocketReturn {
     sendRaw({ type: 'queue:leave' });
     setChatPhase('idle');
   }, [sendRaw]);
-
-  const createPrivateRoom = useCallback(() => {
-    activeQueueSearchRef.current = null;
-    setPrivateError(null);
-    sendOrQueue({ type: 'private:create' });
-  }, [sendOrQueue]);
-
-  const cancelPrivateRoom = useCallback(() => {
-    setPrivateCode(null);
-    setPrivateError(null);
-    sendRaw({ type: 'private:cancel' });
-  }, [sendRaw]);
-
-  const joinPrivateRoom = useCallback(
-    (code: string) => {
-      activeQueueSearchRef.current = null;
-      setPrivateError(null);
-      sendOrQueue({ type: 'private:join', code });
-    },
-    [sendOrQueue],
-  );
 
   const sendMessage = useCallback(
     (rawText: string): boolean => {
@@ -581,32 +649,26 @@ export function useStrangerSocket(): UseStrangerSocketReturn {
     setChatError(null);
   }, []);
 
-  const clearPrivateError = useCallback(() => setPrivateError(null), []);
   const clearChatError = useCallback(() => setChatError(null), []);
 
   return {
     wsStatus,
+    serverUnavailable,
     onlineCount,
     chatPhase,
     activeMatch,
     messages,
     partnerTyping,
-    privateCode,
-    privateError,
     chatError,
     reportConfirmation,
     endReason,
     joinQueue,
     leaveQueue,
-    createPrivateRoom,
-    cancelPrivateRoom,
-    joinPrivateRoom,
     sendMessage,
     sendTyping,
     leaveChat,
     reportChat,
     resetToIdle,
-    clearPrivateError,
     clearChatError,
   };
 }

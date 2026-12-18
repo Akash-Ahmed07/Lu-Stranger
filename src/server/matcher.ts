@@ -16,7 +16,6 @@ export interface ChatMessageRecord {
 
 export interface EphemeralRoom {
   roomId: string;
-  mode: 'random' | 'private';
   scope: MatchScope;
   topic: string;
   participants: [string, string];
@@ -44,28 +43,17 @@ export interface FeedbackRecord {
   createdAt: number;
 }
 
-export interface PrivateInvite {
-  code: string;
-  creatorId: string;
-  createdAt: number;
-}
-
 export type JoinQueueResult =
   | { status: 'matched'; room: EphemeralRoom; partnerId: string }
   | { status: 'waiting'; entry: QueueEntry; position: number }
   | { status: 'error'; message: string };
 
-export type JoinPrivateResult =
-  | { status: 'matched'; room: EphemeralRoom; partnerId: string }
-  | { status: 'error'; message: string };
-
-const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const MAX_MESSAGE_LENGTH = 1000;
 const MAX_TOPIC_LENGTH = 24;
 const MAX_STORED_REPORTS = 500;
 const MAX_STORED_FEEDBACK = 300;
 const REPORT_GRACE_MS = 60_000;
-const PRIVATE_INVITE_TTL_MS = 30 * 60_000;
+const FALLBACK_BROADEN_WAIT_MS = 3_000;
 const MAX_MESSAGES_PER_5S = 12;
 const MAX_QUEUE_ACTIONS_PER_10S = 10;
 
@@ -87,21 +75,18 @@ export function sanitizeMessageText(raw: unknown): string {
   return cleaned.slice(0, MAX_MESSAGE_LENGTH);
 }
 
-export function sanitizeRoomCode(raw: unknown): string {
-  if (typeof raw !== 'string') return '';
-  return raw
-    .toUpperCase()
-    .replace(/[^A-Z0-9]/g, '')
-    .slice(0, 8);
-}
-
-export function canEntriesMatch(a: QueueEntry, b: QueueEntry): boolean {
+export function canEntriesMatch(a: QueueEntry, b: QueueEntry, now = Date.now()): boolean {
   if (a.clientId === b.clientId) return false;
-  if (a.scope !== b.scope) return false;
-  if (a.topic && b.topic) {
-    return a.topic === b.topic;
+  if (a.scope === b.scope) {
+    if (a.topic && b.topic) {
+      return a.topic === b.topic;
+    }
+    return true;
   }
-  return true;
+  // Allow cross-scope matching once either user has waited >= FALLBACK_BROADEN_WAIT_MS
+  const aWaited = now - a.enqueuedAt >= FALLBACK_BROADEN_WAIT_MS;
+  const bWaited = now - b.enqueuedAt >= FALLBACK_BROADEN_WAIT_MS;
+  return aWaited || bWaited;
 }
 
 export class StrangerMatcher {
@@ -124,8 +109,6 @@ export class StrangerMatcher {
   private rooms = new Map<string, EphemeralRoom>();
   private activeRoomCount = 0;
   private clientToRoom = new Map<string, string>();
-  private privateByCode = new Map<string, PrivateInvite>();
-  private clientToPrivateCode = new Map<string, string>();
   private messageTimestamps = new Map<string, number[]>();
   private queueActionTimestamps = new Map<string, number[]>();
   private reports: ReportRecord[] = [];
@@ -219,7 +202,6 @@ export class StrangerMatcher {
     wasWaiting: boolean;
   } {
     const wasWaiting = this.leaveQueue(clientId);
-    this.cancelPrivateInvite(clientId);
     const leaveResult = this.leaveRoom(clientId, now);
     this.connectedClients.delete(clientId);
     this.messageTimestamps.delete(clientId);
@@ -272,7 +254,6 @@ export class StrangerMatcher {
       this.detachClientFromClosedRoom(clientId, now);
     }
 
-    this.cancelPrivateInvite(clientId);
     this.leaveQueue(clientId);
 
     const topic = normalizeTopic(rawTopic);
@@ -286,27 +267,45 @@ export class StrangerMatcher {
     let partnerId: string | undefined;
 
     if (topic) {
-      // Pass 1: Exact topic match in O(1)
+      // Pass 1: Exact topic match in same scope (O(1))
       partnerId = this.pickFirstFromSet(this.taggedQueue[scope].get(topic), clientId);
-      // Pass 2: Compatible untagged user in same scope in O(1)
+      // Pass 2: Compatible untagged user in same scope (O(1))
       if (!partnerId) {
         partnerId = this.pickFirstFromSet(this.untaggedQueue[scope], clientId);
       }
     } else {
-      // Pass 1: Untagged user in same scope in O(1)
+      // Pass 1: Untagged user in same scope (O(1))
       partnerId = this.pickFirstFromSet(this.untaggedQueue[scope], clientId);
-      // Pass 2: Any user in same scope in O(1)
+      // Pass 2: Any user in same scope (O(1))
       if (!partnerId) {
         partnerId = this.pickFirstFromSet(this.allScopeQueue[scope], clientId);
+      }
+      // Pass 3: If joining Open Match (no topic), pair with any untagged user in campus too
+      if (!partnerId && scope === 'open') {
+        partnerId = this.pickFirstFromSet(this.untaggedQueue.campus, clientId);
+      }
+    }
+
+    // Pass 4: If someone in the opposite scope has already waited >= 3s, match immediately
+    if (!partnerId) {
+      const otherScope: MatchScope = scope === 'campus' ? 'open' : 'campus';
+      for (const otherId of this.allScopeQueue[otherScope]) {
+        if (otherId === clientId) continue;
+        const otherEntry = this.queueByClient.get(otherId);
+        if (otherEntry && now - otherEntry.enqueuedAt >= FALLBACK_BROADEN_WAIT_MS) {
+          partnerId = otherId;
+          break;
+        }
       }
     }
 
     if (partnerId) {
       const partner = this.dequeueEntry(partnerId);
       if (partner) {
+        const effectiveScope: MatchScope =
+          partner.scope === scope ? scope : 'open';
         const room = this.createRoom({
-          mode: 'random',
-          scope,
+          scope: effectiveScope,
           topic: topic && partner.topic === topic ? topic : '',
           clientA: partner.clientId,
           clientB: clientId,
@@ -320,111 +319,62 @@ export class StrangerMatcher {
     return { status: 'waiting', entry: candidate, position: this.queueByClient.size };
   }
 
+  /**
+   * Periodically pairs any waiting users who have waited >= FALLBACK_BROADEN_WAIT_MS
+   * across different scopes or topics so nobody remains stuck alone while another user waits.
+   */
+  matchWaitingFallback(now = Date.now()): Array<{ room: EphemeralRoom; clientA: string; clientB: string }> {
+    if (this.queueByClient.size < 2) return [];
+
+    const waitingEntries = Array.from(this.queueByClient.values());
+    const eligible = waitingEntries.filter(
+      (entry) => now - entry.enqueuedAt >= FALLBACK_BROADEN_WAIT_MS,
+    );
+    if (eligible.length === 0) return [];
+
+    const pairs: Array<{ room: EphemeralRoom; clientA: string; clientB: string }> = [];
+    const pairedIds = new Set<string>();
+
+    for (const first of eligible) {
+      if (pairedIds.has(first.clientId) || !this.queueByClient.has(first.clientId)) continue;
+
+      let chosen: QueueEntry | undefined;
+      for (const candidate of waitingEntries) {
+        if (candidate.clientId === first.clientId) continue;
+        if (pairedIds.has(candidate.clientId) || !this.queueByClient.has(candidate.clientId)) continue;
+        chosen = candidate;
+        // Prefer same scope if available, otherwise take first waiting user
+        if (candidate.scope === first.scope) break;
+      }
+
+      if (chosen) {
+        pairedIds.add(first.clientId);
+        pairedIds.add(chosen.clientId);
+        const a = this.dequeueEntry(first.clientId);
+        const b = this.dequeueEntry(chosen.clientId);
+        if (a && b) {
+          const effectiveScope: MatchScope = a.scope === b.scope ? a.scope : 'open';
+          const effectiveTopic = a.topic && a.topic === b.topic ? a.topic : '';
+          const room = this.createRoom({
+            scope: effectiveScope,
+            topic: effectiveTopic,
+            clientA: a.clientId,
+            clientB: b.clientId,
+            now,
+          });
+          pairs.push({ room, clientA: a.clientId, clientB: b.clientId });
+        }
+      }
+    }
+
+    return pairs;
+  }
+
   leaveQueue(clientId: string): boolean {
     return Boolean(this.dequeueEntry(clientId));
   }
 
-  createPrivateInvite(clientId: string, now = Date.now()): { code: string } | { error: string } {
-    if (!this.connectedClients.has(clientId)) {
-      return { error: 'Session is not connected.' };
-    }
-    if (this.isActionRateLimited(this.queueActionTimestamps, clientId, 10_000, MAX_QUEUE_ACTIONS_PER_10S, now)) {
-      return { error: 'Too many room requests. Please wait a few seconds.' };
-    }
-
-    const existingRoomId = this.clientToRoom.get(clientId);
-    if (existingRoomId) {
-      const existing = this.rooms.get(existingRoomId);
-      if (existing && existing.closedAt === null) {
-        return { error: 'Leave your current chat before creating a private room.' };
-      }
-      this.detachClientFromClosedRoom(clientId, now);
-    }
-
-    this.leaveQueue(clientId);
-    this.cancelPrivateInvite(clientId);
-
-    let code = '';
-    for (let attempt = 0; attempt < 24; attempt++) {
-      let candidate = '';
-      for (let i = 0; i < 6; i++) {
-        candidate += CODE_ALPHABET[Math.floor(Math.random() * CODE_ALPHABET.length)];
-      }
-      if (!this.privateByCode.has(candidate)) {
-        code = candidate;
-        break;
-      }
-    }
-    if (!code) {
-      return { error: 'Unable to allocate room code. Please try again.' };
-    }
-
-    this.privateByCode.set(code, { code, creatorId: clientId, createdAt: now });
-    this.clientToPrivateCode.set(clientId, code);
-    return { code };
-  }
-
-  cancelPrivateInvite(clientId: string): boolean {
-    const existingCode = this.clientToPrivateCode.get(clientId);
-    if (!existingCode) return false;
-    this.clientToPrivateCode.delete(clientId);
-    this.privateByCode.delete(existingCode);
-    return true;
-  }
-
-  joinPrivateInvite(clientId: string, rawCode: string, now = Date.now()): JoinPrivateResult {
-    if (!this.connectedClients.has(clientId)) {
-      return { status: 'error', message: 'Session is not connected.' };
-    }
-    if (this.isActionRateLimited(this.queueActionTimestamps, clientId, 10_000, MAX_QUEUE_ACTIONS_PER_10S, now)) {
-      return { status: 'error', message: 'Too many join attempts. Please wait a few seconds.' };
-    }
-
-    const code = sanitizeRoomCode(rawCode);
-    if (code.length < 4) {
-      return { status: 'error', message: 'Enter a valid 6-character room code.' };
-    }
-
-    const invite = this.privateByCode.get(code);
-    if (!invite) {
-      return { status: 'error', message: 'Private room code not found or expired.' };
-    }
-    if (now - invite.createdAt > PRIVATE_INVITE_TTL_MS) {
-      this.privateByCode.delete(code);
-      this.clientToPrivateCode.delete(invite.creatorId);
-      return { status: 'error', message: 'Private room code expired.' };
-    }
-    if (invite.creatorId === clientId) {
-      return { status: 'error', message: 'You cannot join your own room code.' };
-    }
-    if (!this.connectedClients.has(invite.creatorId)) {
-      this.privateByCode.delete(code);
-      this.clientToPrivateCode.delete(invite.creatorId);
-      return { status: 'error', message: 'The room creator is no longer online.' };
-    }
-
-    this.leaveQueue(clientId);
-    this.cancelPrivateInvite(clientId);
-    this.detachClientFromClosedRoom(clientId, now);
-    this.detachClientFromClosedRoom(invite.creatorId, now);
-
-    this.privateByCode.delete(code);
-    this.clientToPrivateCode.delete(invite.creatorId);
-
-    const room = this.createRoom({
-      mode: 'private',
-      scope: 'campus',
-      topic: '',
-      clientA: invite.creatorId,
-      clientB: clientId,
-      now,
-    });
-
-    return { status: 'matched', room, partnerId: invite.creatorId };
-  }
-
   private createRoom(params: {
-    mode: 'random' | 'private';
     scope: MatchScope;
     topic: string;
     clientA: string;
@@ -434,7 +384,6 @@ export class StrangerMatcher {
     const roomId = this.nextId('room');
     const room: EphemeralRoom = {
       roomId,
-      mode: params.mode,
       scope: params.scope,
       topic: params.topic,
       participants: [params.clientA, params.clientB],
@@ -564,15 +513,6 @@ export class StrangerMatcher {
     for (const [roomId, room] of this.rooms.entries()) {
       if (room.closedAt !== null && now - room.closedAt >= REPORT_GRACE_MS) {
         this.purgeRoom(roomId);
-        purged += 1;
-      }
-    }
-    for (const [code, invite] of this.privateByCode.entries()) {
-      if (now - invite.createdAt >= PRIVATE_INVITE_TTL_MS) {
-        this.privateByCode.delete(code);
-        if (this.clientToPrivateCode.get(invite.creatorId) === code) {
-          this.clientToPrivateCode.delete(invite.creatorId);
-        }
         purged += 1;
       }
     }

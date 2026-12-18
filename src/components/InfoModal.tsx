@@ -86,12 +86,8 @@ export function InfoModal({ type, onClose }: InfoModalProps) {
                 text-only chat without accounts, profiles, or saved history.
               </p>
               <p>
-                <strong>Random matching:</strong> Click Start chatting, confirm the community rules,
-                choose LU Campus or Open Match, and optionally enter a shared topic.
-              </p>
-              <p>
-                <strong>Private rooms:</strong> Click the Friends icon to generate a temporary
-                6-character room code and share it with a classmate or friend.
+                <strong>Instant matching:</strong> Click Start chatting, confirm the community
+                rules, choose Open Match or LU Campus, and optionally enter a shared topic.
               </p>
             </>
           )}
@@ -99,12 +95,12 @@ export function InfoModal({ type, onClose }: InfoModalProps) {
           {type === 'updates' && (
             <>
               <p>
-                <strong>LU Strangers Launch:</strong> Real-time WebSocket pairing tailored for
-                Leading University students and open campus conversations.
+                <strong>LU Strangers Launch:</strong> Real-time pairing tailored for Leading
+                University students and open anonymous conversations.
               </p>
               <p>
-                <strong>Shared Topics &amp; Private Codes:</strong> Match with someone interested in
-                the same subject or invite a friend with a one-time 6-character code.
+                <strong>Smart Queue &amp; Shared Topics:</strong> Match on a shared interest or
+                automatically pair with available strangers when the queue is quiet.
               </p>
               <p>
                 <strong>True Zero History:</strong> Ephemeral in-memory sessions are purged the

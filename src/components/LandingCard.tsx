@@ -1,19 +1,19 @@
-import { ArrowRight, Check, Lock, Users } from 'lucide-react';
+import { ArrowRight, Check, Lock } from 'lucide-react';
 import { LuLogo } from './LuLogo';
 import type { WsStatus } from '../hooks/useStrangerSocket';
 
 interface LandingCardProps {
-  onlineCount: number;
+  onlineCount: number | null;
   wsStatus: WsStatus;
+  serverUnavailable: boolean;
   onStartClick: () => void;
-  onOpenPrivateRoom: () => void;
 }
 
 export function LandingCard({
   onlineCount,
   wsStatus,
+  serverUnavailable,
   onStartClick,
-  onOpenPrivateRoom,
 }: LandingCardProps) {
   return (
     <section
@@ -38,41 +38,40 @@ export function LandingCard({
       </p>
 
       <div className="mt-4 inline-flex items-center gap-2 text-sm text-[#354c45] dark:text-[#b6c9c3]">
-        {wsStatus === 'connected' ? (
-          <span
-            className="w-2 h-2 rounded-full bg-[#10b981] shrink-0"
-            aria-hidden="true"
-          />
+        <span
+          className={`w-2 h-2 rounded-full shrink-0 ${
+            serverUnavailable
+              ? 'bg-[#ef4444]'
+              : wsStatus === 'connected'
+                ? 'bg-[#10b981]'
+                : 'bg-[#94a3b8]'
+          }`}
+          aria-hidden="true"
+        />
+        {serverUnavailable ? (
+          <span className="text-[#b91c1c] dark:text-[#f87171]">
+            Match server offline — retrying...
+          </span>
+        ) : onlineCount === null ? (
+          <span>Checking live online count...</span>
         ) : (
-          <span
-            className="w-2 h-2 rounded-full bg-[#94a3b8] shrink-0"
-            aria-hidden="true"
-          />
+          <>
+            <span className="font-semibold tabular-nums text-[#0f241e] dark:text-[#eef4f2]">
+              {onlineCount.toLocaleString()}
+            </span>
+            <span>{onlineCount === 1 ? 'stranger online now' : 'strangers online now'}</span>
+          </>
         )}
-        <span className="font-semibold tabular-nums text-[#0f241e] dark:text-[#eef4f2]">
-          {onlineCount.toLocaleString()}
-        </span>
-        <span>{onlineCount === 1 ? 'stranger online now' : 'strangers online now'}</span>
       </div>
 
-      <div className="mt-6 w-full flex items-center gap-2.5">
+      <div className="mt-6 w-full">
         <button
           type="button"
           onClick={onStartClick}
-          className="flex-1 min-h-[48px] px-6 py-3 rounded-2xl bg-[#0b6e4f] hover:bg-[#08583f] active:scale-[0.99] dark:bg-[#138a63] dark:hover:bg-[#169e72] text-white font-display font-semibold text-[15px] inline-flex items-center justify-center gap-2 transition-all cursor-pointer shadow-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0b6e4f]"
+          className="w-full min-h-[48px] px-6 py-3 rounded-2xl bg-[#0b6e4f] hover:bg-[#08583f] active:scale-[0.99] dark:bg-[#138a63] dark:hover:bg-[#169e72] text-white font-display font-semibold text-[15px] inline-flex items-center justify-center gap-2 transition-all cursor-pointer shadow-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0b6e4f]"
         >
           <span>Start chatting</span>
           <ArrowRight className="w-4 h-4" aria-hidden="true" />
-        </button>
-
-        <button
-          type="button"
-          onClick={onOpenPrivateRoom}
-          aria-label="Pair with a friend via room code"
-          title="Pair with a friend via room code"
-          className="min-h-[48px] min-w-[48px] rounded-2xl bg-[#0b6e4f]/10 hover:bg-[#0b6e4f]/18 dark:bg-[#138a63]/20 dark:hover:bg-[#138a63]/30 text-[#0b6e4f] dark:text-[#5ed3aa] inline-flex items-center justify-center transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0b6e4f]"
-        >
-          <Users className="w-5 h-5" aria-hidden="true" />
         </button>
       </div>
 

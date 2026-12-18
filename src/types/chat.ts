@@ -16,7 +16,6 @@ export interface ChatMessage {
 
 export interface ActiveMatchInfo {
   roomId: string;
-  mode: 'random' | 'private';
   scope: MatchScope;
   topic: string;
 }

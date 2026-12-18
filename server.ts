@@ -18,14 +18,14 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 // Capacity & anti-flood guardrails
 const MAX_WS_CONNECTIONS = Number(process.env.MAX_WS_CONNECTIONS) || 10_000;
 const MAX_WS_PER_IP = Number(process.env.MAX_WS_PER_IP) || 500;
-const MAX_WS_FRAMES_PER_5S = 45;
+const MAX_WS_FRAMES_PER_5S = 60;
 const WS_SOFT_BACKPRESSURE_BYTES = 64 * 1024;
 const WS_HARD_BACKPRESSURE_BYTES = 1024 * 1024;
-const STATS_BROADCAST_INTERVAL_MS = 1_000;
+const STATS_BROADCAST_INTERVAL_MS = 500;
 const HTTP_RATE_WINDOW_MS = 60_000;
-const HTTP_MAX_POST_PER_MIN = 120;
+const HTTP_MAX_POST_PER_MIN = 240;
 const MAX_HTTP_RATE_ENTRIES = 10_000;
-const HTTP_SESSION_TTL_MS = 25_000;
+const HTTP_SESSION_TTL_MS = 45_000;
 
 interface HttpClientState {
   ip: string;
@@ -100,6 +100,16 @@ function deliverToClient(
   if (nonCritical && httpClient.outbox.length > 20) {
     return false;
   }
+
+  // Coalesce stats:update inside HTTP outbox so stale counts don't pile up
+  if (payload.type === 'stats:update') {
+    const idx = httpClient.outbox.findIndex((e) => e.type === 'stats:update');
+    if (idx !== -1) {
+      httpClient.outbox[idx] = payload;
+      return true;
+    }
+  }
+
   httpClient.outbox.push(payload);
   if (httpClient.outbox.length > 200) {
     httpClient.outbox.shift();
@@ -113,13 +123,20 @@ function flushStatsBroadcast(): void {
   statsDirty = false;
 
   const stats = matcher.getStats();
-  const raw = JSON.stringify({
+  const payload = {
     type: 'stats:update',
     onlineCount: stats.onlineCount,
-  });
+  };
+  const raw = JSON.stringify(payload);
 
   for (const ws of sockets.values()) {
     safeSendRaw(ws, raw, true);
+  }
+
+  for (const [clientId, httpClient] of httpClients.entries()) {
+    if (httpClient.waiter) {
+      deliverToClient(clientId, payload, true);
+    }
   }
 }
 
@@ -168,6 +185,18 @@ function handleClientAction(clientId: string, msg: Record<string, unknown>, now 
   const type = typeof msg.type === 'string' ? msg.type : '';
 
   switch (type) {
+    case 'ping': {
+      deliverToClient(
+        clientId,
+        {
+          type: 'pong',
+          onlineCount: matcher.getStats().onlineCount,
+        },
+        true,
+      );
+      break;
+    }
+
     case 'queue:join': {
       const scope: MatchScope = msg.scope === 'open' ? 'open' : 'campus';
       const topic = typeof msg.topic === 'string' ? msg.topic : '';
@@ -190,7 +219,6 @@ function handleClientAction(clientId: string, msg: Record<string, unknown>, now 
       const matchPayload = {
         type: 'match:found',
         roomId: result.room.roomId,
-        mode: result.room.mode,
         scope: result.room.scope,
         topic: result.room.topic,
       };
@@ -202,41 +230,6 @@ function handleClientAction(clientId: string, msg: Record<string, unknown>, now 
     case 'queue:leave': {
       matcher.leaveQueue(clientId);
       deliverToClient(clientId, { type: 'queue:left' });
-      break;
-    }
-
-    case 'private:create': {
-      const created = matcher.createPrivateInvite(clientId, now);
-      if ('error' in created) {
-        deliverToClient(clientId, { type: 'private:error', message: created.error });
-        return;
-      }
-      deliverToClient(clientId, { type: 'private:created', code: created.code });
-      break;
-    }
-
-    case 'private:cancel': {
-      matcher.cancelPrivateInvite(clientId);
-      deliverToClient(clientId, { type: 'private:cancelled' });
-      break;
-    }
-
-    case 'private:join': {
-      const code = typeof msg.code === 'string' ? msg.code : '';
-      const joined = matcher.joinPrivateInvite(clientId, code, now);
-      if (joined.status === 'error') {
-        deliverToClient(clientId, { type: 'private:error', message: joined.message });
-        return;
-      }
-      const matchPayload = {
-        type: 'match:found',
-        roomId: joined.room.roomId,
-        mode: joined.room.mode,
-        scope: joined.room.scope,
-        topic: '',
-      };
-      deliverToClient(clientId, matchPayload);
-      deliverToClient(joined.partnerId, matchPayload);
       break;
     }
 
@@ -334,8 +327,10 @@ async function startServer(): Promise<void> {
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
   app.use(express.json({ limit: '16kb' }));
+  app.use(express.text({ type: 'text/plain', limit: '4kb' }));
 
   app.get('/api/health', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
       ...matcher.getStats(),
@@ -345,10 +340,11 @@ async function startServer(): Promise<void> {
   });
 
   app.get('/api/stats', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     res.json(matcher.getStats());
   });
 
-  // HTTP real-time fallback endpoints (used automatically if WebSockets are blocked)
+  // HTTP real-time fallback endpoints (used automatically if WebSockets are blocked or slow)
   app.post('/api/rt/session', (req, res) => {
     const ip = getClientIp(req);
     if (isHttpRateLimited(ip)) {
@@ -404,6 +400,7 @@ async function startServer(): Promise<void> {
   });
 
   app.get('/api/rt/poll', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     const clientId = typeof req.query.clientId === 'string' ? req.query.clientId : '';
     const secret = typeof req.query.sessionSecret === 'string' ? req.query.sessionSecret : '';
     const expectedSecret = sessionSecrets.get(clientId);
@@ -445,8 +442,19 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/rt/disconnect', (req, res) => {
-    const clientId = typeof req.body?.clientId === 'string' ? req.body.clientId : '';
-    const secret = typeof req.body?.sessionSecret === 'string' ? req.body.sessionSecret : '';
+    let parsedBody: Record<string, unknown> = {};
+    if (typeof req.body === 'string') {
+      try {
+        parsedBody = JSON.parse(req.body) as Record<string, unknown>;
+      } catch {
+        parsedBody = {};
+      }
+    } else if (req.body && typeof req.body === 'object') {
+      parsedBody = req.body as Record<string, unknown>;
+    }
+
+    const clientId = typeof parsedBody.clientId === 'string' ? parsedBody.clientId : '';
+    const secret = typeof parsedBody.sessionSecret === 'string' ? parsedBody.sessionSecret : '';
     const expectedSecret = sessionSecrets.get(clientId);
     if (!clientId || !expectedSecret || secret !== expectedSecret) {
       res.json({ ok: true });
@@ -593,6 +601,7 @@ async function startServer(): Promise<void> {
 
     ws.on('message', (rawData) => {
       const now = Date.now();
+      aliveMap.set(ws, true);
       if (isWsFrameRateExceeded(ws, now)) {
         deliverToClient(clientId, { type: 'chat:error', message: 'Rate limit exceeded. Slow down.' });
         ws.close(1008, 'Rate limit exceeded');
@@ -635,6 +644,21 @@ async function startServer(): Promise<void> {
     });
   });
 
+  // 1-second sweep for progressive fallback pairing across scopes/topics
+  const fallbackMatchInterval = setInterval(() => {
+    const pairs = matcher.matchWaitingFallback(Date.now());
+    for (const { room, clientA, clientB } of pairs) {
+      const matchPayload = {
+        type: 'match:found',
+        roomId: room.roomId,
+        scope: room.scope,
+        topic: room.topic,
+      };
+      deliverToClient(clientA, matchPayload);
+      deliverToClient(clientB, matchPayload);
+    }
+  }, 1_000);
+
   const maintenanceInterval = setInterval(() => {
     const now = Date.now();
     for (const ws of wss.clients) {
@@ -676,9 +700,10 @@ async function startServer(): Promise<void> {
         httpPostRates.delete(ip);
       }
     }
-  }, 15_000);
+  }, 12_000);
 
   wss.on('close', () => {
+    clearInterval(fallbackMatchInterval);
     clearInterval(maintenanceInterval);
     if (statsBroadcastTimer !== null) {
       clearTimeout(statsBroadcastTimer);
@@ -705,6 +730,7 @@ async function startServer(): Promise<void> {
 
   const shutdown = (signal: string) => {
     console.log(`Received ${signal}, closing LU Strangers gracefully...`);
+    clearInterval(fallbackMatchInterval);
     clearInterval(maintenanceInterval);
     for (const ws of wss.clients) {
       try {

@@ -13,11 +13,12 @@ import type { ActiveMatchInfo, ChatMessage, ChatPhase, MatchScope } from '../typ
 
 interface ChatWorkspaceProps {
   wsStatus: WsStatus;
+  serverUnavailable: boolean;
   chatPhase: ChatPhase;
   activeMatch: ActiveMatchInfo | null;
   messages: ChatMessage[];
   partnerTyping: boolean;
-  onlineCount: number;
+  onlineCount: number | null;
   selectedScope: MatchScope;
   selectedTopic: string;
   chatError: string | null;
@@ -40,6 +41,7 @@ function formatMessageTime(ts: number): string {
 
 export function ChatWorkspace({
   wsStatus,
+  serverUnavailable,
   chatPhase,
   activeMatch,
   messages,
@@ -169,7 +171,11 @@ export function ChatWorkspace({
         </div>
 
         <h1 className="mt-6 font-display text-xl font-bold text-[#0b3b2c] dark:text-[#f0f7f4]">
-          {wsStatus === 'connected' ? 'Looking for a stranger...' : 'Connecting to match server...'}
+          {serverUnavailable
+            ? 'Match server unreachable'
+            : wsStatus === 'connected'
+              ? 'Looking for a stranger...'
+              : 'Connecting to match server...'}
         </h1>
 
         <p className="mt-2 text-sm text-[#526962] dark:text-[#9cb2ab]">
@@ -177,9 +183,18 @@ export function ChatWorkspace({
           {selectedTopic ? ` · Topic: ${selectedTopic}` : ''}
         </p>
 
-        <p className="mt-1.5 text-xs text-[#698079] dark:text-[#849b94] tabular-nums">
-          {onlineCount.toLocaleString()} {onlineCount === 1 ? 'person' : 'people'} online now
-        </p>
+        {serverUnavailable ? (
+          <p className="mt-2 text-xs text-[#b91c1c] dark:text-[#f87171] max-w-[34ch]">
+            Could not reach the real-time server. Make sure the Node server is running, retrying
+            automatically...
+          </p>
+        ) : (
+          onlineCount !== null && (
+            <p className="mt-1.5 text-xs text-[#698079] dark:text-[#849b94] tabular-nums">
+              {onlineCount.toLocaleString()} {onlineCount === 1 ? 'person' : 'people'} online now
+            </p>
+          )
+        )}
 
         {chatError && (
           <p role="alert" className="mt-3 text-xs text-[#b91c1c] dark:text-[#f87171]">
@@ -188,7 +203,7 @@ export function ChatWorkspace({
         )}
 
         <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
-          {canBroaden && (
+          {canBroaden && !serverUnavailable && (
             <button
               type="button"
               onClick={onBroadenSearch}
@@ -220,7 +235,7 @@ export function ChatWorkspace({
           <LuLogo size="sm" />
           <div className="min-w-0">
             <h1 className="font-display text-sm sm:text-base font-bold text-[#0b3b2c] dark:text-[#f0f7f4] truncate">
-              {activeMatch?.mode === 'private' ? 'Friend (Private)' : 'Stranger'}
+              Stranger
             </h1>
             <p className="text-xs text-[#526962] dark:text-[#9cb2ab] truncate">
               {chatPhase === 'connected'

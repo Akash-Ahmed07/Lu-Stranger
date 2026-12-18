@@ -3,7 +3,6 @@ import { Analytics } from '@vercel/analytics/react';
 import { ChatWorkspace } from './components/ChatWorkspace';
 import { InfoModal } from './components/InfoModal';
 import { LandingCard } from './components/LandingCard';
-import { PrivateRoomModal } from './components/PrivateRoomModal';
 import { ReportModal } from './components/ReportModal';
 import { RulesGateCard } from './components/RulesGateCard';
 import { TopBarControls } from './components/TopBarControls';
@@ -20,10 +19,8 @@ export default function App() {
   });
 
   const [screen, setScreen] = useState<AppScreen>('landing');
-  const [scope, setScope] = useState<MatchScope>('campus');
+  const [scope, setScope] = useState<MatchScope>('open');
   const [topic, setTopic] = useState<string>('');
-  const [privateModalOpen, setPrivateModalOpen] = useState<boolean>(false);
-  const [initialRoomCode, setInitialRoomCode] = useState<string>('');
   const [reportModalOpen, setReportModalOpen] = useState<boolean>(false);
   const [infoModal, setInfoModal] = useState<InfoModalType>(null);
 
@@ -43,26 +40,19 @@ export default function App() {
     }
   }, [isDark]);
 
-  // Automatically switch to chat screen when a match is found (e.g. from private room invite)
+  // Automatically switch to chat screen when waiting or matched
   useEffect(() => {
     if (socket.chatPhase === 'connected' || socket.chatPhase === 'waiting') {
       setScreen('chat');
-      setPrivateModalOpen(false);
     }
   }, [socket.chatPhase]);
 
-  // Handle ?autostart=1 and ?room=CODE query parameters once on mount
+  // Handle ?autostart=1 query parameter once on mount
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    const roomParam = params.get('room');
-    const autostartParam = params.get('autostart');
-
-    if (roomParam) {
-      setInitialRoomCode(roomParam.toUpperCase().slice(0, 8));
-      setPrivateModalOpen(true);
-    } else if (autostartParam === '1') {
+    if (params.get('autostart') === '1') {
       setScreen('chat');
-      socket.joinQueue('campus', '');
+      socket.joinQueue('open', '');
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -100,7 +90,6 @@ export default function App() {
         <TopBarControls
           isDark={isDark}
           onToggleTheme={() => setIsDark((prev) => !prev)}
-          onOpenPrivateRoom={() => setPrivateModalOpen(true)}
         />
       </header>
 
@@ -109,8 +98,8 @@ export default function App() {
           <LandingCard
             onlineCount={socket.onlineCount}
             wsStatus={socket.wsStatus}
+            serverUnavailable={socket.serverUnavailable}
             onStartClick={() => setScreen('rules')}
-            onOpenPrivateRoom={() => setPrivateModalOpen(true)}
           />
         )}
 
@@ -127,6 +116,7 @@ export default function App() {
         {screen === 'chat' && (
           <ChatWorkspace
             wsStatus={socket.wsStatus}
+            serverUnavailable={socket.serverUnavailable}
             chatPhase={socket.chatPhase}
             activeMatch={socket.activeMatch}
             messages={socket.messages}
@@ -197,18 +187,6 @@ export default function App() {
           </nav>
         </footer>
       )}
-
-      <PrivateRoomModal
-        isOpen={privateModalOpen}
-        privateCode={socket.privateCode}
-        privateError={socket.privateError}
-        initialJoinCode={initialRoomCode}
-        onClose={() => setPrivateModalOpen(false)}
-        onCreateRoom={socket.createPrivateRoom}
-        onCancelRoom={socket.cancelPrivateRoom}
-        onJoinRoom={socket.joinPrivateRoom}
-        onClearError={socket.clearPrivateError}
-      />
 
       <ReportModal
         isOpen={reportModalOpen}
