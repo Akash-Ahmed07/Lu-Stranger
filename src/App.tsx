@@ -83,6 +83,12 @@ export default function App() {
     socket.joinQueue(scope, topic);
   };
 
+  const handleBroadenSearch = () => {
+    setScope('open');
+    setTopic('');
+    socket.joinQueue('open', '');
+  };
+
   const handleBackHome = () => {
     socket.resetToIdle();
     setScreen('landing');
@@ -120,6 +126,7 @@ export default function App() {
 
         {screen === 'chat' && (
           <ChatWorkspace
+            wsStatus={socket.wsStatus}
             chatPhase={socket.chatPhase}
             activeMatch={socket.activeMatch}
             messages={socket.messages}
@@ -130,6 +137,7 @@ export default function App() {
             chatError={socket.chatError}
             reportConfirmation={socket.reportConfirmation}
             onCancelSearch={handleCancelSearch}
+            onBroadenSearch={handleBroadenSearch}
             onSendMessage={socket.sendMessage}
             onSendTyping={socket.sendTyping}
             onLeaveChat={socket.leaveChat}

@@ -8,9 +8,11 @@ import {
   X,
 } from 'lucide-react';
 import { LuLogo } from './LuLogo';
+import type { WsStatus } from '../hooks/useStrangerSocket';
 import type { ActiveMatchInfo, ChatMessage, ChatPhase, MatchScope } from '../types/chat';
 
 interface ChatWorkspaceProps {
+  wsStatus: WsStatus;
   chatPhase: ChatPhase;
   activeMatch: ActiveMatchInfo | null;
   messages: ChatMessage[];
@@ -21,6 +23,7 @@ interface ChatWorkspaceProps {
   chatError: string | null;
   reportConfirmation: string | null;
   onCancelSearch: () => void;
+  onBroadenSearch: () => void;
   onSendMessage: (text: string) => boolean;
   onSendTyping: (isTyping: boolean) => void;
   onLeaveChat: () => void;
@@ -36,6 +39,7 @@ function formatMessageTime(ts: number): string {
 }
 
 export function ChatWorkspace({
+  wsStatus,
   chatPhase,
   activeMatch,
   messages,
@@ -46,6 +50,7 @@ export function ChatWorkspace({
   chatError,
   reportConfirmation,
   onCancelSearch,
+  onBroadenSearch,
   onSendMessage,
   onSendTyping,
   onLeaveChat,
@@ -56,6 +61,7 @@ export function ChatWorkspace({
 }: ChatWorkspaceProps) {
   const [draft, setDraft] = useState('');
   const [confirmLeave, setConfirmLeave] = useState(false);
+  const [showBroadenHint, setShowBroadenHint] = useState(false);
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -65,6 +71,15 @@ export function ChatWorkspace({
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, partnerTyping, chatPhase]);
+
+  useEffect(() => {
+    if (chatPhase === 'waiting') {
+      setShowBroadenHint(false);
+      const timer = window.setTimeout(() => setShowBroadenHint(true), 4000);
+      return () => window.clearTimeout(timer);
+    }
+    setShowBroadenHint(false);
+  }, [chatPhase, selectedScope, selectedTopic]);
 
   useEffect(() => {
     if (chatPhase === 'connected') {
@@ -135,6 +150,8 @@ export function ChatWorkspace({
   };
 
   if (chatPhase === 'waiting') {
+    const canBroaden = showBroadenHint && (selectedScope === 'campus' || Boolean(selectedTopic));
+
     return (
       <section
         aria-live="polite"
@@ -152,7 +169,7 @@ export function ChatWorkspace({
         </div>
 
         <h1 className="mt-6 font-display text-xl font-bold text-[#0b3b2c] dark:text-[#f0f7f4]">
-          Looking for a stranger...
+          {wsStatus === 'connected' ? 'Looking for a stranger...' : 'Connecting to match server...'}
         </h1>
 
         <p className="mt-2 text-sm text-[#526962] dark:text-[#9cb2ab]">
@@ -164,13 +181,30 @@ export function ChatWorkspace({
           {onlineCount.toLocaleString()} {onlineCount === 1 ? 'person' : 'people'} online now
         </p>
 
-        <button
-          type="button"
-          onClick={onCancelSearch}
-          className="mt-7 min-h-[44px] px-6 py-2.5 rounded-xl border border-[#cfd9d6] dark:border-[#263430] text-sm font-medium text-[#2c443d] dark:text-[#c7d6d1] hover:bg-[#f2f6f5] dark:hover:bg-[#192320] transition-colors cursor-pointer"
-        >
-          Cancel
-        </button>
+        {chatError && (
+          <p role="alert" className="mt-3 text-xs text-[#b91c1c] dark:text-[#f87171]">
+            {chatError}
+          </p>
+        )}
+
+        <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
+          {canBroaden && (
+            <button
+              type="button"
+              onClick={onBroadenSearch}
+              className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#0b6e4f] hover:bg-[#08583f] dark:bg-[#138a63] dark:hover:bg-[#169e72] text-white text-sm font-semibold transition-colors cursor-pointer"
+            >
+              Try Open Match
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onCancelSearch}
+            className="min-h-[44px] px-6 py-2.5 rounded-xl border border-[#cfd9d6] dark:border-[#263430] text-sm font-medium text-[#2c443d] dark:text-[#c7d6d1] hover:bg-[#f2f6f5] dark:hover:bg-[#192320] transition-colors cursor-pointer"
+          >
+            Cancel
+          </button>
+        </div>
       </section>
     );
   }

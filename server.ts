@@ -23,11 +23,20 @@ const WS_SOFT_BACKPRESSURE_BYTES = 64 * 1024;
 const WS_HARD_BACKPRESSURE_BYTES = 1024 * 1024;
 const STATS_BROADCAST_INTERVAL_MS = 1_000;
 const HTTP_RATE_WINDOW_MS = 60_000;
-const HTTP_MAX_POST_PER_MIN = 40;
+const HTTP_MAX_POST_PER_MIN = 120;
 const MAX_HTTP_RATE_ENTRIES = 10_000;
+const HTTP_SESSION_TTL_MS = 25_000;
+
+interface HttpClientState {
+  ip: string;
+  lastSeenAt: number;
+  outbox: Record<string, unknown>[];
+  waiter: ((events: Record<string, unknown>[]) => void) | null;
+}
 
 const matcher = new StrangerMatcher();
 const sockets = new Map<string, WebSocket>();
+const httpClients = new Map<string, HttpClientState>();
 const sessionSecrets = new Map<string, string>();
 const ipConnectionCounts = new Map<string, number>();
 const aliveMap = new WeakMap<WebSocket, boolean>();
@@ -67,8 +76,35 @@ function safeSendRaw(ws: WebSocket | undefined, raw: string, nonCritical = false
   }
 }
 
-function sendJson(ws: WebSocket | undefined, payload: Record<string, unknown>, nonCritical = false): boolean {
-  return safeSendRaw(ws, JSON.stringify(payload), nonCritical);
+function deliverToClient(
+  clientId: string | undefined,
+  payload: Record<string, unknown>,
+  nonCritical = false,
+): boolean {
+  if (!clientId) return false;
+  const ws = sockets.get(clientId);
+  if (ws) {
+    return safeSendRaw(ws, JSON.stringify(payload), nonCritical);
+  }
+
+  const httpClient = httpClients.get(clientId);
+  if (!httpClient) return false;
+
+  if (httpClient.waiter) {
+    const resolveWaiter = httpClient.waiter;
+    httpClient.waiter = null;
+    resolveWaiter([payload]);
+    return true;
+  }
+
+  if (nonCritical && httpClient.outbox.length > 20) {
+    return false;
+  }
+  httpClient.outbox.push(payload);
+  if (httpClient.outbox.length > 200) {
+    httpClient.outbox.shift();
+  }
+  return true;
 }
 
 function flushStatsBroadcast(): void {
@@ -77,13 +113,13 @@ function flushStatsBroadcast(): void {
   statsDirty = false;
 
   const stats = matcher.getStats();
-  const payload = JSON.stringify({
+  const raw = JSON.stringify({
     type: 'stats:update',
     onlineCount: stats.onlineCount,
   });
 
   for (const ws of sockets.values()) {
-    safeSendRaw(ws, payload, true);
+    safeSendRaw(ws, raw, true);
   }
 }
 
@@ -128,6 +164,171 @@ function isHttpRateLimited(ip: string, now = Date.now()): boolean {
   return existing.count > HTTP_MAX_POST_PER_MIN;
 }
 
+function handleClientAction(clientId: string, msg: Record<string, unknown>, now = Date.now()): void {
+  const type = typeof msg.type === 'string' ? msg.type : '';
+
+  switch (type) {
+    case 'queue:join': {
+      const scope: MatchScope = msg.scope === 'open' ? 'open' : 'campus';
+      const topic = typeof msg.topic === 'string' ? msg.topic : '';
+      const result = matcher.joinQueue(clientId, scope, topic, now);
+
+      if (result.status === 'error') {
+        deliverToClient(clientId, { type: 'error', message: result.message });
+        return;
+      }
+      if (result.status === 'waiting') {
+        deliverToClient(clientId, {
+          type: 'queue:waiting',
+          scope: result.entry.scope,
+          topic: result.entry.topic,
+          position: result.position,
+        });
+        return;
+      }
+
+      const matchPayload = {
+        type: 'match:found',
+        roomId: result.room.roomId,
+        mode: result.room.mode,
+        scope: result.room.scope,
+        topic: result.room.topic,
+      };
+      deliverToClient(clientId, matchPayload);
+      deliverToClient(result.partnerId, matchPayload);
+      break;
+    }
+
+    case 'queue:leave': {
+      matcher.leaveQueue(clientId);
+      deliverToClient(clientId, { type: 'queue:left' });
+      break;
+    }
+
+    case 'private:create': {
+      const created = matcher.createPrivateInvite(clientId, now);
+      if ('error' in created) {
+        deliverToClient(clientId, { type: 'private:error', message: created.error });
+        return;
+      }
+      deliverToClient(clientId, { type: 'private:created', code: created.code });
+      break;
+    }
+
+    case 'private:cancel': {
+      matcher.cancelPrivateInvite(clientId);
+      deliverToClient(clientId, { type: 'private:cancelled' });
+      break;
+    }
+
+    case 'private:join': {
+      const code = typeof msg.code === 'string' ? msg.code : '';
+      const joined = matcher.joinPrivateInvite(clientId, code, now);
+      if (joined.status === 'error') {
+        deliverToClient(clientId, { type: 'private:error', message: joined.message });
+        return;
+      }
+      const matchPayload = {
+        type: 'match:found',
+        roomId: joined.room.roomId,
+        mode: joined.room.mode,
+        scope: joined.room.scope,
+        topic: '',
+      };
+      deliverToClient(clientId, matchPayload);
+      deliverToClient(joined.partnerId, matchPayload);
+      break;
+    }
+
+    case 'chat:message': {
+      const clientMsgId = typeof msg.clientMsgId === 'string' ? msg.clientMsgId.slice(0, 64) : undefined;
+      const sent = matcher.sendMessage(clientId, msg.text, now);
+      if (!sent.ok) {
+        deliverToClient(clientId, { type: 'chat:error', message: sent.error });
+        return;
+      }
+      deliverToClient(clientId, {
+        type: 'chat:message',
+        id: sent.message.id,
+        roomId: sent.room.roomId,
+        sender: 'you',
+        text: sent.message.text,
+        timestamp: sent.message.timestamp,
+        clientMsgId,
+      });
+      deliverToClient(sent.partnerId, {
+        type: 'chat:message',
+        id: sent.message.id,
+        roomId: sent.room.roomId,
+        sender: 'stranger',
+        text: sent.message.text,
+        timestamp: sent.message.timestamp,
+      });
+      break;
+    }
+
+    case 'chat:typing': {
+      const room = matcher.getRoomForClient(clientId);
+      const partnerId = matcher.getPartnerId(clientId);
+      if (room && partnerId) {
+        deliverToClient(
+          partnerId,
+          {
+            type: 'chat:typing',
+            roomId: room.roomId,
+            isTyping: Boolean(msg.isTyping),
+          },
+          true,
+        );
+      }
+      break;
+    }
+
+    case 'chat:leave': {
+      const { room, partnerId } = matcher.leaveRoom(clientId, now);
+      if (room && partnerId) {
+        deliverToClient(partnerId, {
+          type: 'chat:partner_left',
+          roomId: room.roomId,
+          reason: 'left',
+        });
+      }
+      deliverToClient(clientId, {
+        type: 'chat:ended',
+        roomId: room?.roomId ?? null,
+        reason: 'you_left',
+      });
+      break;
+    }
+
+    case 'chat:report': {
+      const reason = typeof msg.reason === 'string' ? msg.reason : '';
+      const details = typeof msg.details === 'string' ? msg.details : '';
+      const reported = matcher.reportCurrentRoom(clientId, reason, details, now);
+      if (!reported.ok) {
+        deliverToClient(clientId, { type: 'chat:error', message: reported.error });
+        return;
+      }
+      if (reported.partnerId) {
+        deliverToClient(reported.partnerId, {
+          type: 'chat:partner_left',
+          roomId: reported.report.roomId,
+          reason: 'left',
+        });
+      }
+      deliverToClient(clientId, {
+        type: 'chat:reported',
+        reportId: reported.report.reportId,
+        roomId: reported.report.roomId,
+      });
+      break;
+    }
+
+    default:
+      break;
+  }
+}
+
 async function startServer(): Promise<void> {
   const app = express();
   app.set('trust proxy', 1);
@@ -145,6 +346,129 @@ async function startServer(): Promise<void> {
 
   app.get('/api/stats', (_req, res) => {
     res.json(matcher.getStats());
+  });
+
+  // HTTP real-time fallback endpoints (used automatically if WebSockets are blocked)
+  app.post('/api/rt/session', (req, res) => {
+    const ip = getClientIp(req);
+    if (isHttpRateLimited(ip)) {
+      res.status(429).json({ ok: false, error: 'Too many requests.' });
+      return;
+    }
+    if (sockets.size + httpClients.size >= MAX_WS_CONNECTIONS) {
+      res.status(503).json({ ok: false, error: 'Server is at capacity right now.' });
+      return;
+    }
+
+    const clientId = crypto.randomUUID();
+    const sessionSecret = crypto.randomBytes(24).toString('hex');
+    sessionSecrets.set(clientId, sessionSecret);
+    httpClients.set(clientId, {
+      ip,
+      lastSeenAt: Date.now(),
+      outbox: [],
+      waiter: null,
+    });
+    matcher.registerClient(clientId);
+    scheduleStatsBroadcast();
+
+    res.status(201).json({
+      ok: true,
+      clientId,
+      sessionSecret,
+      onlineCount: matcher.getStats().onlineCount,
+    });
+  });
+
+  app.post('/api/rt/action', (req, res) => {
+    const clientId = typeof req.body?.clientId === 'string' ? req.body.clientId : '';
+    const secret = typeof req.body?.sessionSecret === 'string' ? req.body.sessionSecret : '';
+    const expectedSecret = sessionSecrets.get(clientId);
+    const httpClient = httpClients.get(clientId);
+
+    if (!clientId || !expectedSecret || secret !== expectedSecret || !httpClient) {
+      res.status(401).json({ ok: false, error: 'Session expired.' });
+      return;
+    }
+
+    httpClient.lastSeenAt = Date.now();
+    const payload = req.body?.payload;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      res.status(400).json({ ok: false, error: 'Invalid payload.' });
+      return;
+    }
+
+    handleClientAction(clientId, payload as Record<string, unknown>, Date.now());
+    const events = httpClient.outbox.splice(0, httpClient.outbox.length);
+    res.json({ ok: true, events, onlineCount: matcher.getStats().onlineCount });
+  });
+
+  app.get('/api/rt/poll', (req, res) => {
+    const clientId = typeof req.query.clientId === 'string' ? req.query.clientId : '';
+    const secret = typeof req.query.sessionSecret === 'string' ? req.query.sessionSecret : '';
+    const expectedSecret = sessionSecrets.get(clientId);
+    const httpClient = httpClients.get(clientId);
+
+    if (!clientId || !expectedSecret || secret !== expectedSecret || !httpClient) {
+      res.status(401).json({ ok: false, error: 'Session expired.' });
+      return;
+    }
+
+    httpClient.lastSeenAt = Date.now();
+    if (httpClient.outbox.length > 0) {
+      const events = httpClient.outbox.splice(0, httpClient.outbox.length);
+      res.json({ ok: true, events, onlineCount: matcher.getStats().onlineCount });
+      return;
+    }
+
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      if (httpClient.waiter) httpClient.waiter = null;
+      res.json({ ok: true, events: [], onlineCount: matcher.getStats().onlineCount });
+    }, 10_000);
+
+    httpClient.waiter = (events) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      res.json({ ok: true, events, onlineCount: matcher.getStats().onlineCount });
+    };
+
+    req.on('close', () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      httpClient.waiter = null;
+    });
+  });
+
+  app.post('/api/rt/disconnect', (req, res) => {
+    const clientId = typeof req.body?.clientId === 'string' ? req.body.clientId : '';
+    const secret = typeof req.body?.sessionSecret === 'string' ? req.body.sessionSecret : '';
+    const expectedSecret = sessionSecrets.get(clientId);
+    if (!clientId || !expectedSecret || secret !== expectedSecret) {
+      res.json({ ok: true });
+      return;
+    }
+    const httpClient = httpClients.get(clientId);
+    if (httpClient?.waiter) {
+      httpClient.waiter([]);
+      httpClient.waiter = null;
+    }
+    httpClients.delete(clientId);
+    sessionSecrets.delete(clientId);
+    const { leftRoom, partnerId } = matcher.unregisterClient(clientId);
+    if (leftRoom && partnerId) {
+      deliverToClient(partnerId, {
+        type: 'chat:partner_left',
+        roomId: leftRoom.roomId,
+        reason: 'disconnected',
+      });
+    }
+    scheduleStatsBroadcast();
+    res.json({ ok: true });
   });
 
   app.post('/api/feedback', (req, res) => {
@@ -185,7 +509,7 @@ async function startServer(): Promise<void> {
     }
 
     if (result.partnerId) {
-      sendJson(sockets.get(result.partnerId), {
+      deliverToClient(result.partnerId, {
         type: 'chat:partner_left',
         roomId: result.report.roomId,
         reason: 'left',
@@ -195,7 +519,6 @@ async function startServer(): Promise<void> {
     res.status(201).json({ ok: true, reportId: result.report.reportId });
   });
 
-  // Handle malformed JSON bodies cleanly without crashing
   app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
     if (err && typeof err === 'object' && 'type' in err && (err as { type?: string }).type === 'entity.parse.failed') {
       res.status(400).json({ ok: false, error: 'Invalid JSON request body.' });
@@ -205,9 +528,8 @@ async function startServer(): Promise<void> {
   });
 
   const httpServer = http.createServer(app);
-  // Protect against slowloris & stalled HTTP connections
   httpServer.headersTimeout = 10_000;
-  httpServer.requestTimeout = 15_000;
+  httpServer.requestTimeout = 20_000;
   httpServer.keepAliveTimeout = 60_000;
   httpServer.on('error', (err) => {
     console.error('HTTP server error:', err);
@@ -217,7 +539,7 @@ async function startServer(): Promise<void> {
     server: httpServer,
     path: '/ws',
     maxPayload: 8192,
-    perMessageDeflate: false, // Avoid CPU/memory amplification under thousands of concurrent sockets
+    perMessageDeflate: false,
   });
 
   wss.on('error', (err) => {
@@ -227,17 +549,15 @@ async function startServer(): Promise<void> {
   wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
     const clientIp = getClientIp(req);
 
-    // Global capacity check
-    if (sockets.size >= MAX_WS_CONNECTIONS) {
-      sendJson(ws, { type: 'error', message: 'Server is at capacity right now. Please try again shortly.' });
+    if (sockets.size + httpClients.size >= MAX_WS_CONNECTIONS) {
+      safeSendRaw(ws, JSON.stringify({ type: 'error', message: 'Server is at capacity right now. Please try again shortly.' }));
       ws.close(1013, 'Server busy');
       return;
     }
 
-    // Per-IP flood guard
     const currentIpCount = ipConnectionCounts.get(clientIp) || 0;
     if (currentIpCount >= MAX_WS_PER_IP) {
-      sendJson(ws, { type: 'error', message: 'Too many open connections from your network.' });
+      safeSendRaw(ws, JSON.stringify({ type: 'error', message: 'Too many open connections from your network.' }));
       ws.close(1008, 'Too many connections');
       return;
     }
@@ -251,7 +571,7 @@ async function startServer(): Promise<void> {
     aliveMap.set(ws, true);
     matcher.registerClient(clientId);
 
-    sendJson(ws, {
+    deliverToClient(clientId, {
       type: 'session:init',
       clientId,
       sessionSecret,
@@ -260,7 +580,6 @@ async function startServer(): Promise<void> {
     scheduleStatsBroadcast();
 
     ws.on('error', () => {
-      // Prevent unhandled socket error from crashing Node
       try {
         ws.terminate();
       } catch {
@@ -275,7 +594,7 @@ async function startServer(): Promise<void> {
     ws.on('message', (rawData) => {
       const now = Date.now();
       if (isWsFrameRateExceeded(ws, now)) {
-        sendJson(ws, { type: 'chat:error', message: 'Rate limit exceeded. Slow down.' });
+        deliverToClient(clientId, { type: 'chat:error', message: 'Rate limit exceeded. Slow down.' });
         ws.close(1008, 'Rate limit exceeded');
         return;
       }
@@ -286,172 +605,11 @@ async function startServer(): Promise<void> {
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
         msg = parsed as Record<string, unknown>;
       } catch {
-        sendJson(ws, { type: 'error', message: 'Invalid message payload.' });
+        deliverToClient(clientId, { type: 'error', message: 'Invalid message payload.' });
         return;
       }
 
-      const type = typeof msg.type === 'string' ? msg.type : '';
-
-      switch (type) {
-        case 'queue:join': {
-          const scope: MatchScope = msg.scope === 'open' ? 'open' : 'campus';
-          const topic = typeof msg.topic === 'string' ? msg.topic : '';
-          const result = matcher.joinQueue(clientId, scope, topic, now);
-
-          if (result.status === 'error') {
-            sendJson(ws, { type: 'error', message: result.message });
-            return;
-          }
-          if (result.status === 'waiting') {
-            sendJson(ws, {
-              type: 'queue:waiting',
-              scope: result.entry.scope,
-              topic: result.entry.topic,
-              position: result.position,
-            });
-            return;
-          }
-
-          const matchPayload = {
-            type: 'match:found',
-            roomId: result.room.roomId,
-            mode: result.room.mode,
-            scope: result.room.scope,
-            topic: result.room.topic,
-          };
-          sendJson(ws, matchPayload);
-          sendJson(sockets.get(result.partnerId), matchPayload);
-          break;
-        }
-
-        case 'queue:leave': {
-          matcher.leaveQueue(clientId);
-          sendJson(ws, { type: 'queue:left' });
-          break;
-        }
-
-        case 'private:create': {
-          const created = matcher.createPrivateInvite(clientId, now);
-          if ('error' in created) {
-            sendJson(ws, { type: 'private:error', message: created.error });
-            return;
-          }
-          sendJson(ws, { type: 'private:created', code: created.code });
-          break;
-        }
-
-        case 'private:cancel': {
-          matcher.cancelPrivateInvite(clientId);
-          sendJson(ws, { type: 'private:cancelled' });
-          break;
-        }
-
-        case 'private:join': {
-          const code = typeof msg.code === 'string' ? msg.code : '';
-          const joined = matcher.joinPrivateInvite(clientId, code, now);
-          if (joined.status === 'error') {
-            sendJson(ws, { type: 'private:error', message: joined.message });
-            return;
-          }
-          const matchPayload = {
-            type: 'match:found',
-            roomId: joined.room.roomId,
-            mode: joined.room.mode,
-            scope: joined.room.scope,
-            topic: '',
-          };
-          sendJson(ws, matchPayload);
-          sendJson(sockets.get(joined.partnerId), matchPayload);
-          break;
-        }
-
-        case 'chat:message': {
-          const clientMsgId = typeof msg.clientMsgId === 'string' ? msg.clientMsgId.slice(0, 64) : undefined;
-          const sent = matcher.sendMessage(clientId, msg.text, now);
-          if (!sent.ok) {
-            sendJson(ws, { type: 'chat:error', message: sent.error });
-            return;
-          }
-          sendJson(ws, {
-            type: 'chat:message',
-            id: sent.message.id,
-            roomId: sent.room.roomId,
-            sender: 'you',
-            text: sent.message.text,
-            timestamp: sent.message.timestamp,
-            clientMsgId,
-          });
-          sendJson(sockets.get(sent.partnerId), {
-            type: 'chat:message',
-            id: sent.message.id,
-            roomId: sent.room.roomId,
-            sender: 'stranger',
-            text: sent.message.text,
-            timestamp: sent.message.timestamp,
-          });
-          break;
-        }
-
-        case 'chat:typing': {
-          const room = matcher.getRoomForClient(clientId);
-          const partnerId = matcher.getPartnerId(clientId);
-          if (room && partnerId) {
-            sendJson(
-              sockets.get(partnerId),
-              {
-                type: 'chat:typing',
-                roomId: room.roomId,
-                isTyping: Boolean(msg.isTyping),
-              },
-              true,
-            );
-          }
-          break;
-        }
-
-        case 'chat:leave': {
-          const { room, partnerId } = matcher.leaveRoom(clientId, now);
-          if (room && partnerId) {
-            sendJson(sockets.get(partnerId), {
-              type: 'chat:partner_left',
-              roomId: room.roomId,
-              reason: 'left',
-            });
-          }
-          sendJson(ws, {
-            type: 'chat:ended',
-            roomId: room?.roomId ?? null,
-            reason: 'you_left',
-          });
-          break;
-        }
-
-        case 'chat:report': {
-          const reason = typeof msg.reason === 'string' ? msg.reason : '';
-          const details = typeof msg.details === 'string' ? msg.details : '';
-          const reported = matcher.reportCurrentRoom(clientId, reason, details, now);
-          if (!reported.ok) {
-            sendJson(ws, { type: 'chat:error', message: reported.error });
-            return;
-          }
-          if (reported.partnerId) {
-            sendJson(sockets.get(reported.partnerId), {
-              type: 'chat:partner_left',
-              roomId: reported.report.roomId,
-              reason: 'left',
-            });
-          }
-          sendJson(ws, {
-            type: 'chat:reported',
-            reportId: reported.report.reportId,
-            roomId: reported.report.roomId,
-          });
-          break;
-        }
-
-        default:
-          break;
-      }
+      handleClientAction(clientId, msg, now);
     });
 
     ws.on('close', () => {
@@ -467,7 +625,7 @@ async function startServer(): Promise<void> {
 
       const { leftRoom, partnerId } = matcher.unregisterClient(clientId);
       if (leftRoom && partnerId) {
-        sendJson(sockets.get(partnerId), {
+        deliverToClient(partnerId, {
           type: 'chat:partner_left',
           roomId: leftRoom.roomId,
           reason: 'disconnected',
@@ -491,13 +649,34 @@ async function startServer(): Promise<void> {
         ws.terminate();
       }
     }
+
+    for (const [clientId, httpClient] of httpClients.entries()) {
+      if (now - httpClient.lastSeenAt >= HTTP_SESSION_TTL_MS) {
+        if (httpClient.waiter) {
+          httpClient.waiter([]);
+          httpClient.waiter = null;
+        }
+        httpClients.delete(clientId);
+        sessionSecrets.delete(clientId);
+        const { leftRoom, partnerId } = matcher.unregisterClient(clientId, now);
+        if (leftRoom && partnerId) {
+          deliverToClient(partnerId, {
+            type: 'chat:partner_left',
+            roomId: leftRoom.roomId,
+            reason: 'disconnected',
+          });
+        }
+        scheduleStatsBroadcast();
+      }
+    }
+
     matcher.pruneExpiredClosedRooms(now);
     for (const [ip, bucket] of httpPostRates.entries()) {
       if (now >= bucket.resetAt) {
         httpPostRates.delete(ip);
       }
     }
-  }, 25_000);
+  }, 15_000);
 
   wss.on('close', () => {
     clearInterval(maintenanceInterval);
