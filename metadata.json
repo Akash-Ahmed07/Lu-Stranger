@@ -1,0 +1,6 @@
+{
+  "name": "LU Strangers",
+  "description": "Anonymous real-time 1-on-1 stranger chat for Leading University with zero signup and zero chat history.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
